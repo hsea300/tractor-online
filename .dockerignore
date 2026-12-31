@@ -9,3 +9,4 @@
 !transport.js
 !vendor/
 !vendor/**
+!ice-config.js

@@ -117,7 +117,7 @@ try {
   await hostSawRejoinP;
 
   // Host disconnects -> Guest notified
-  const guestSawHostDropP = waitForMsg(guestWs2, (m) => m.type === "ws-host-disconnected");
+  const guestSawHostDropP = waitForMsg(guestWs2, (m) => m.type === "ws-host-reconnecting");
   hostWs.close();
   await guestSawHostDropP;
   guestWs2.close();

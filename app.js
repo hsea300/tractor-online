@@ -76,12 +76,23 @@ let ui = {
   selectedCardIds: [],
   localError: "",
   viewState: null, // Public state + myHand + mySeat received from Host
+  connectionNote: "",
+  lastStateVersion: 0,
 };
 
 // ==================== HOST AUTHORITATIVE STATE ====================
 let hostState = null;
 let aiTimer = null;
 let trickEndTimer = null;
+let automationKey = "";
+let actionDeadline = 0;
+let actionKind = "";
+let watchdogStarted = false;
+const HUMAN_TURN_MS = 60000;
+const DECLARE_CONFIRM_MS = 45000;
+const AI_DELAY_MS = 480;
+const TRICK_END_MS = 1250;
+
 
 function clearHostTimers() {
   if (aiTimer) {
@@ -143,7 +154,33 @@ function initHostRoom(roomCode, hostName, playerCount) {
     toast: "",
     seatsLocked: false,
     seatVersion: 0,
+    stateVersion: 0,
   };
+}
+
+function stampDeadline(state) {
+  if (!state) return state;
+  state._deadlineLocal = state.actionRemainingMs ? Date.now() + state.actionRemainingMs : 0;
+  return state;
+}
+
+function applyIncomingState(state) {
+  if (!state) return false;
+  const version = state.stateVersion || 0;
+  if (ui.lastStateVersion && version && version < ui.lastStateVersion) return false;
+  ui.lastStateVersion = version || ui.lastStateVersion;
+  ui.viewState = stampDeadline(state);
+  const handIds = new Set((state.myHand || []).map((c) => c.id));
+  ui.selectedCardIds = ui.selectedCardIds.filter((id) => handIds.has(id));
+  return true;
+}
+
+function requestResync() {
+  if (role === "host") {
+    if (hostState) broadcastHostState();
+    return;
+  }
+  if (role === "guest") transport?.sendToHost({ type: "resync" });
 }
 
 function buildViewStateForSeat(hs, seatIdx) {
@@ -158,6 +195,9 @@ function buildViewStateForSeat(hs, seatIdx) {
     isHost: !!hs.seats[seatIdx]?.isHost,
     seatsLocked: !!hs.seatsLocked,
     seatVersion: hs.seatVersion || 0,
+    stateVersion: hs.stateVersion || 0,
+    actionRemainingMs: actionDeadline ? Math.max(0, actionDeadline - Date.now()) : 0,
+    actionKind,
     myHand: hs.hands[seatIdx] || [],
     seats: hs.seats.map((s) => ({
       seat: s.seat,
@@ -188,8 +228,11 @@ function buildViewStateForSeat(hs, seatIdx) {
 
 function broadcastHostState() {
   if (!hostState) return;
+  hostState.stateVersion = (hostState.stateVersion || 0) + 1;
+  armAutomation();
   // Update host UI directly
-  ui.viewState = buildViewStateForSeat(hostState, hostSeatIndex(hostState));
+  ui.viewState = stampDeadline(buildViewStateForSeat(hostState, hostSeatIndex(hostState)));
+  ui.lastStateVersion = hostState.stateVersion || 0;
   // Send tailored state (only their own hand!) to each connected human guest
   for (const s of hostState.seats) {
     if (s.isHuman && !s.isHost && s.connected && s.clientId) {
@@ -340,7 +383,7 @@ function hostExecutePlay(seat, cards) {
 function hostAdvanceAfterTrick() {
   if (!hostState || hostState.phase !== "trickEnd") return;
   clearHostTimers();
-  if (hostState.hands[0].length === 0) {
+  if ((hostState.hands[hostState.dealer] || hostState.hands[0] || []).length === 0) {
     const lastWinningCardsCount = hostState.trickPlays[0]?.cards.length ?? 1;
     const summary = scoreHand(
       hostState.attackerPoints,
@@ -370,60 +413,160 @@ function hostAdvanceAfterTrick() {
   broadcastHostState();
 }
 
-function scheduleHostAutomation() {
+function automationSignature() {
+  if (!hostState) return "";
+  return [
+    hostState.phase,
+    hostState.turn,
+    hostState.dealer,
+    hostState.trickPlays.length,
+    hostState.trickHistory.length,
+    hostState.handNumber,
+    hostState.seats.map((s) => (s.isHuman && s.connected ? "1" : "0")).join(""),
+  ].join(":");
+}
+
+function armAutomation() {
   if (!hostState) return;
-  clearHostTimers();
+  const key = automationSignature();
+  if (key === automationKey && actionDeadline) return;
+  automationKey = key;
+  const now = Date.now();
+  const hidden = typeof document !== "undefined" && document.hidden;
+  actionKind = "";
+  actionDeadline = 0;
 
   if (hostState.phase === "trickEnd") {
-    trickEndTimer = setTimeout(() => {
-      hostAdvanceAfterTrick();
-    }, 1250);
+    actionKind = "trick";
+    actionDeadline = now + (hidden ? 200 : TRICK_END_MS);
     return;
   }
-
+  if (hostState.phase === "declare") {
+    actionKind = "declare";
+    actionDeadline = now + DECLARE_CONFIRM_MS;
+    return;
+  }
   if (hostState.phase === "bury") {
     const dealerSeat = hostState.seats[hostState.dealer];
-    if (!dealerSeat.isHuman || !dealerSeat.connected) {
-      aiTimer = setTimeout(() => {
-        const cfg = getGameConfig(hostState.playerCount);
-        const rank = hostState.levels[hostState.declarerTeam];
-        const buried = chooseAiBury(
-          hostState.hands[hostState.dealer],
-          cfg.kittySize,
-          hostState.trumpSuit,
-          rank
-        );
-        const bIds = new Set(buried.map((c) => c.id));
-        hostState.hands[hostState.dealer] = hostState.hands[hostState.dealer].filter(
-          (c) => !bIds.has(c.id)
-        );
-        hostState.kitty = buried;
-        hostState.turn = hostState.dealer;
-        hostState.phase = "play";
-        hostState.statusMessage = `${dealerSeat.name} (AI) buried ${cfg.kittySize} cards and leads Trick 1.`;
-        broadcastHostState();
-      }, 450);
-    }
+    const ai = !dealerSeat.isHuman || !dealerSeat.connected;
+    actionKind = ai ? "ai" : "human";
+    actionDeadline = now + (ai ? (hidden ? 0 : 450) : HUMAN_TURN_MS);
     return;
   }
-
   if (hostState.phase === "play") {
     const seatObj = hostState.seats[hostState.turn];
-    if (!seatObj.isHuman || !seatObj.connected) {
-      aiTimer = setTimeout(() => {
-        const rank = hostState.levels[hostState.declarerTeam];
-        const cards = chooseAiPlay(
-          hostState.turn,
-          hostState.hands[hostState.turn],
-          hostState.trickPlays,
-          hostState.trumpSuit,
-          rank,
-          hostState.playerCount
-        );
-        hostExecutePlay(hostState.turn, cards);
-      }, 480);
-    }
+    const ai = !seatObj || !seatObj.isHuman || !seatObj.connected;
+    actionKind = ai ? "ai" : "human";
+    actionDeadline = now + (ai ? (hidden ? 0 : AI_DELAY_MS) : HUMAN_TURN_MS);
   }
+}
+
+function scheduleHostAutomation() {
+  armAutomation();
+  startWatchdog();
+}
+
+function aiBuryDealer() {
+  const cfg = getGameConfig(hostState.playerCount);
+  const rank = hostState.levels[hostState.declarerTeam];
+  const dealerSeat = hostState.seats[hostState.dealer];
+  const buried = chooseAiBury(hostState.hands[hostState.dealer], cfg.kittySize, hostState.trumpSuit, rank);
+  const bIds = new Set(buried.map((c) => c.id));
+  hostState.hands[hostState.dealer] = hostState.hands[hostState.dealer].filter((c) => !bIds.has(c.id));
+  hostState.kitty = buried;
+  hostState.turn = hostState.dealer;
+  hostState.phase = "play";
+  hostState.statusMessage = dealerSeat.name + " buried " + cfg.kittySize + " cards and leads Trick 1.";
+  broadcastHostState();
+}
+
+function aiPlayTurn() {
+  const rank = hostState.levels[hostState.declarerTeam];
+  let cards;
+  try {
+    cards = chooseAiPlay(
+      hostState.turn,
+      hostState.hands[hostState.turn],
+      hostState.trickPlays,
+      hostState.trumpSuit,
+      rank,
+      hostState.playerCount
+    );
+  } catch (err) {
+    const leadPat = hostState.trickPlays.length
+      ? analyzePlay(hostState.trickPlays[0].cards, hostState.trumpSuit, rank)
+      : null;
+    const need = !leadPat ? 1 : leadPat.type === "single" ? 1 : leadPat.pairCount * 2;
+    cards = hostState.hands[hostState.turn].slice(0, need);
+  }
+  hostExecutePlay(hostState.turn, cards);
+}
+
+function tickAutomation() {
+  if (!hostState || !actionDeadline) {
+    updateCountdown();
+    return;
+  }
+  if (Date.now() < actionDeadline) {
+    updateCountdown();
+    return;
+  }
+  const kind = actionKind;
+  actionDeadline = 0;
+  automationKey = "";
+  if (hostState.phase === "trickEnd" && kind === "trick") {
+    hostAdvanceAfterTrick();
+    return;
+  }
+  if (hostState.phase === "declare" && kind === "declare") {
+    hostState.toast = "Trump was confirmed automatically after waiting.";
+    hostConfirmTrump();
+    return;
+  }
+  if (hostState.phase === "bury" && (kind === "ai" || kind === "human")) {
+    if (kind === "human") hostState.toast = hostState.seats[hostState.dealer].name + " took too long to bury - AI buried the kitty.";
+    aiBuryDealer();
+    return;
+  }
+  if (hostState.phase === "play" && (kind === "ai" || kind === "human")) {
+    if (kind === "human") {
+      const seatObj = hostState.seats[hostState.turn];
+      hostState.toast = seatObj.name + " took too long - AI played this turn.";
+    }
+    aiPlayTurn();
+  }
+}
+
+function updateCountdown() {
+  const el = document.getElementById("turn-countdown");
+  if (!el) return;
+  const st = ui.viewState;
+  if (!st || !st._deadlineLocal || st.actionKind === "ai" || st.actionKind === "trick") {
+    el.textContent = "";
+    return;
+  }
+  const left = Math.max(0, Math.ceil((st._deadlineLocal - Date.now()) / 1000));
+  if (st.actionKind === "human") el.textContent = "Auto-play in " + left + "s";
+  else if (st.actionKind === "declare") el.textContent = "Trump confirms in " + left + "s";
+  else el.textContent = "";
+}
+
+function startWatchdog() {
+  if (watchdogStarted) return;
+  if (typeof setInterval !== "function" || typeof document === "undefined") return;
+  watchdogStarted = true;
+  try {
+    const blob = new Blob(["setInterval(() => postMessage(1), 400);"], { type: "text/javascript" });
+    const worker = new Worker(URL.createObjectURL(blob));
+    worker.onmessage = () => tickAutomation();
+  } catch (e) {
+    setInterval(() => tickAutomation(), 400);
+  }
+  setInterval(() => tickAutomation(), 1000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && hostState && actionKind === "ai") actionDeadline = Date.now();
+    tickAutomation();
+  });
 }
 
 function sendErrorToSeat(seatIdx, message) {
@@ -440,6 +583,10 @@ function sendErrorToSeat(seatIdx, message) {
 
 function handleSeatIntent(seatIdx, intent) {
   if (!hostState || !intent || !hostState.seats[seatIdx]) return;
+  if (intent.type === "resync") {
+    broadcastHostState();
+    return;
+  }
   if (SEAT_INTENTS.has(intent.type)) {
     const result = applySeatIntent(hostState, seatIdx, intent);
     if (!result.ok) {
@@ -635,6 +782,15 @@ function createRoom() {
     onReady() {
       ui.connectingMsg = "";
       ui.screen = "room";
+      ui.connectionNote = "";
+      broadcastHostState();
+    },
+    onReconnecting() {
+      ui.connectionNote = "Reconnecting to the server...";
+      render();
+    },
+    onReconnected() {
+      ui.connectionNote = "";
       broadcastHostState();
     },
     onGuestConnect() {
@@ -647,6 +803,11 @@ function createRoom() {
       } else if (msg.type === "intent") {
         const seat = hostState?.seats.find((s) => s.clientId === clientId);
         if (seat) handleSeatIntent(seat.seat, msg.intent);
+      } else if (msg.type === "resync") {
+        const seat = hostState?.seats.find((s) => s.clientId === clientId);
+        if (seat) {
+          transport?.sendToGuest(clientId, { type: "state", state: buildViewStateForSeat(hostState, seat.seat) });
+        }
       }
     },
     onGuestDisconnect(clientId) {
@@ -686,18 +847,33 @@ function joinRoom() {
 
   role = "guest";
   transport = createGuestTransport(transportMode, code, {
-    onConnected() {
+    onConnected(rejoined) {
       transport.sendToHost({ type: "join", name });
+      if (rejoined) transport.sendToHost({ type: "resync" });
+      ui.connectionNote = "";
+      ui.hostDisconnected = false;
+    },
+    onReconnecting() {
+      ui.connectionNote = "Connection lost. Reconnecting...";
+      render();
+    },
+    onHostReconnecting() {
+      ui.connectionNote = "Host connection dropped. Waiting for the host to reconnect...";
+      render();
+    },
+    onHostReconnected() {
+      ui.connectionNote = "";
+      ui.hostDisconnected = false;
+      transport.sendToHost({ type: "resync" });
+      render();
     },
     onHostMessage(msg) {
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "state") {
         ui.connectingMsg = "";
         ui.screen = "room";
-        ui.viewState = msg.state;
-        // Prune selected cards no longer in hand
-        const handIds = new Set((msg.state.myHand || []).map((c) => c.id));
-        ui.selectedCardIds = ui.selectedCardIds.filter((id) => handIds.has(id));
+        ui.connectionNote = "";
+        if (!applyIncomingState(msg.state)) return;
         render();
       } else if (msg.type === "error") {
         if (ui.screen !== "room") {
@@ -737,6 +913,8 @@ function leaveRoom(clearErrors = true) {
   ui.screen = "home";
   ui.viewState = null;
   ui.selectedCardIds = [];
+  ui.connectionNote = "";
+  ui.lastStateVersion = 0;
   ui.selectedSeat = null;
   ui.hostDisconnected = false;
   if (clearErrors) {
@@ -1042,10 +1220,12 @@ function renderRoomLobby(st) {
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn-quiet" id="btn-copy-link">${ui.copiedLink ? "Copied Invite Link!" : "Copy Invite Link"}</button>
           <button class="btn-quiet" id="btn-toggle-rules">${ui.showRules ? "Hide Rules" : "Rules"}</button>
+          <button class="btn-quiet" id="btn-resync">Resync</button>
           <button class="btn-danger" id="btn-leave">Leave</button>
         </div>
       </div>
 
+      ${ui.connectionNote ? `<div class="panel" id="connection-note">${ui.connectionNote}</div>` : ""}
       ${ui.hostDisconnected ? `
         <div class="banner-alert">
           <span>Host disconnected — this room has ended.</span>
@@ -1085,6 +1265,7 @@ function renderRoomLobby(st) {
     ui.showRules = !ui.showRules;
     render();
   });
+  document.getElementById("btn-resync")?.addEventListener("click", () => requestResync());
   document.getElementById("btn-leave")?.addEventListener("click", () => leaveRoom(true));
   document.getElementById("btn-back-home")?.addEventListener("click", () => leaveRoom(true));
   document.getElementById("btn-start-game")?.addEventListener("click", () => {
@@ -1199,10 +1380,12 @@ function renderGame(st) {
           <button class="btn-quiet" id="btn-toggle-rules">${ui.showRules ? "Hide Rules" : "Rules"}</button>
           <button class="btn-quiet" id="btn-toggle-history">${ui.showHistory ? "Hide History" : `History (${st.trickHistory.length})`}</button>
           ${st.isHost ? '<button class="btn-quiet" id="btn-new-match">New Match</button>' : ""}
+          <button class="btn-quiet" id="btn-resync">Resync</button>
           <button class="btn-danger" id="btn-leave">Leave</button>
         </div>
       </div>
 
+      ${ui.connectionNote ? `<div class="panel" id="connection-note">${ui.connectionNote}</div>` : ""}
       ${ui.hostDisconnected ? `
         <div class="banner-alert">
           <span>Host disconnected — this room has ended.</span>
@@ -1334,6 +1517,7 @@ function renderGame(st) {
             ${escapeHtml(ui.localError || st.statusMessage)}
           </div>
           ${canInteractHand && ui.selectedCardIds.length > 0 ? `<div class="muted">${ui.selectedCardIds.length} card${ui.selectedCardIds.length > 1 ? "s" : ""} selected</div>` : ""}
+          <div class="muted" id="turn-countdown"></div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           ${st.phase === "play" && st.turn === st.mySeat ? `
@@ -1378,6 +1562,7 @@ function renderGame(st) {
     ui.showHistory = !ui.showHistory;
     render();
   });
+  document.getElementById("btn-resync")?.addEventListener("click", () => requestResync());
   document.getElementById("btn-leave")?.addEventListener("click", () => leaveRoom(true));
   document.getElementById("btn-back-home")?.addEventListener("click", () => leaveRoom(true));
   document.getElementById("btn-new-match")?.addEventListener("click", () => sendIntent({ type: "newMatch" }));
@@ -1461,4 +1646,7 @@ function render() {
 (async function boot() {
   transportMode = await detectTransportMode();
   render();
+  setInterval(() => {
+    if (role === "guest" && ui.screen === "room" && !ui.hostDisconnected) requestResync();
+  }, 12000);
 })();

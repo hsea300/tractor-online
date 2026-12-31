@@ -75,6 +75,19 @@ function attachWebSocket(socket, head) {
         // Ignore broken pipe
       }
     },
+    ping() {
+      if (closed || socket.destroyed) return;
+      try {
+        socket.write(encodeWsFrame(0x9, Buffer.alloc(0)));
+      } catch {
+        // Ignore
+      }
+    },
+    terminate() {
+      closed = true;
+      try { socket.destroy(); } catch {}
+      emitClose();
+    },
     close() {
       if (!closed) {
         closed = true;
@@ -135,6 +148,8 @@ function attachWebSocket(socket, head) {
         } catch {
           // Ignore
         }
+      } else if (opcode === 0xa) {
+        ws.alive = true;
       } else if (opcode === 0x1) {
         const text = payload.toString("utf8");
         for (const fn of listeners.message) fn(text);
@@ -150,6 +165,7 @@ function attachWebSocket(socket, head) {
   socket.on("close", emitClose);
   socket.on("error", emitClose);
   socket.on("end", emitClose);
+  ws.alive = true;
   return ws;
 }
 
@@ -170,19 +186,38 @@ function handleWsConnection(ws) {
       return;
     }
 
+    if (msg.type === "ws-ping") {
+      ws.sendJson({ type: "ws-pong", t: msg.t || Date.now() });
+      return;
+    }
+
     if (msg.type === "ws-register-host") {
       const code = String(msg.roomCode || "").trim().toUpperCase();
       if (!code) return;
-      // Clean up any stale room with the same code
       const existing = rooms.get(code);
-      if (existing) {
-        for (const gws of existing.guests.values()) {
-          gws.sendJson({ type: "ws-host-disconnected" });
-        }
-      }
       role = "host";
       myRoomCode = code;
-      rooms.set(code, { hostWs: ws, guests: new Map() });
+      if (existing) {
+        if (existing.graceTimer) {
+          clearTimeout(existing.graceTimer);
+          existing.graceTimer = null;
+        }
+        const previous = existing.hostWs;
+        existing.hostWs = ws;
+        existing.hostMissing = false;
+        ws.sendJson({ type: "ws-host-ready", roomCode: code, resumed: true });
+        for (const id of existing.guests.keys()) {
+          ws.sendJson({ type: "ws-guest-connected", clientId: id });
+        }
+        for (const gws of existing.guests.values()) {
+          gws.sendJson({ type: "ws-host-reconnected" });
+        }
+        if (previous && previous !== ws) {
+          try { previous.close(); } catch {}
+        }
+        return;
+      }
+      rooms.set(code, { hostWs: ws, guests: new Map(), hostMissing: false, graceTimer: null });
       ws.sendJson({ type: "ws-host-ready", roomCode: code });
       return;
     }
@@ -198,7 +233,11 @@ function handleWsConnection(ws) {
       role = "guest";
       myRoomCode = code;
       myClientId = clientId;
+      const previousGuest = room.guests.get(clientId);
       room.guests.set(clientId, ws);
+      if (previousGuest && previousGuest !== ws) {
+        try { previousGuest.close(); } catch {}
+      }
       ws.sendJson({ type: "ws-joined", roomCode: code, clientId });
       room.hostWs.sendJson({ type: "ws-guest-connected", clientId });
       return;
@@ -231,10 +270,21 @@ function handleWsConnection(ws) {
     if (!room) return;
 
     if (role === "host" && room.hostWs === ws) {
+      room.hostMissing = true;
       for (const gws of room.guests.values()) {
-        gws.sendJson({ type: "ws-host-disconnected" });
+        gws.sendJson({ type: "ws-host-reconnecting" });
       }
-      rooms.delete(myRoomCode);
+      if (room.graceTimer) clearTimeout(room.graceTimer);
+      const code = myRoomCode;
+      room.graceTimer = setTimeout(() => {
+        const current = rooms.get(code);
+        if (!current || !current.hostMissing) return;
+        for (const gws of current.guests.values()) {
+          gws.sendJson({ type: "ws-host-disconnected" });
+        }
+        rooms.delete(code);
+      }, 45000);
+      if (room.graceTimer.unref) room.graceTimer.unref();
     } else if (role === "guest" && myClientId) {
       if (room.guests.get(myClientId) === ws) {
         room.guests.delete(myClientId);
@@ -270,7 +320,7 @@ const server = http.createServer((req, res) => {
     res.end("Bad Request");
     return;
   }
-  const publicFiles = ["index.html", "styles.css", "app.js", "engine.js", "seats.js", "transport.js", "vendor/peerjs.min.js"];
+  const publicFiles = ["index.html", "styles.css", "app.js", "engine.js", "seats.js", "transport.js", "ice-config.js", "vendor/peerjs.min.js"];
   const requested = relPath.startsWith("/") ? relPath.slice(1) : "";
   if (!publicFiles.includes(requested)) {
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
@@ -325,6 +375,22 @@ function getLocalUrls(port) {
   }
   return urls;
 }
+
+const heartbeat = setInterval(() => {
+  for (const room of rooms.values()) {
+    const sockets = [room.hostWs, ...room.guests.values()];
+    for (const sock of sockets) {
+      if (!sock) continue;
+      if (sock.alive === false) {
+        sock.terminate();
+        continue;
+      }
+      sock.alive = false;
+      sock.ping();
+    }
+  }
+}, 25000);
+if (heartbeat.unref) heartbeat.unref();
 
 server.listen(PORT, HOST, () => {
   console.log("Tractor Online / LAN Host running!");
