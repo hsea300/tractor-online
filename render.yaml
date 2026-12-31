@@ -1,0 +1,8 @@
+services:
+  - type: web
+    name: tractor-online
+    runtime: node
+    plan: free
+    buildCommand: echo "Static app - no build step required"
+    startCommand: node lan-host.js
+    healthCheckPath: /healthz

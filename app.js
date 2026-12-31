@@ -1,0 +1,1321 @@
+import {
+  VALID_PLAYER_COUNTS,
+  SUIT_SYMBOLS,
+  getGameConfig,
+  seatTeam,
+  rankLabel,
+  formatCardShort,
+  formatTrumpLabel,
+  cardPoints,
+  sumPoints,
+  createDeck,
+  shuffleDeck,
+  effectiveSuit,
+  sortHand,
+  analyzePlay,
+  patternDescription,
+  validatePlay,
+  resolveTrickWinner,
+  scoreHand,
+  getLegalDeclarations,
+  chooseAiDeclaration,
+  chooseAiBury,
+  chooseAiPlay,
+} from "./engine.js";
+import {
+  detectTransportMode,
+  createHostTransport,
+  createGuestTransport,
+} from "./transport.js";
+
+// ==================== UTILITIES ====================
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function generateRoomCode() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let code = "";
+  for (let i = 0; i < 6; i++) {
+    code += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return code;
+}
+
+function getShareUrl(roomCode) {
+  const url = new URL(window.location.href);
+  url.searchParams.set("room", roomCode);
+  return url.toString();
+}
+
+// ==================== CLIENT STATE ====================
+const appEl = document.getElementById("app");
+const urlParams = new URLSearchParams(window.location.search);
+
+let transportMode = "peerjs"; // "ws" or "peerjs"
+let role = null; // "host" | "guest" | null
+let transport = null;
+
+// UI local state
+let ui = {
+  screen: "home", // "home" | "room"
+  playerName: localStorage.getItem("tractor_player_name") || "",
+  selectedPlayerCount: 4,
+  joinCode: (urlParams.get("room") || "").toUpperCase(),
+  connectingMsg: "",
+  homeError: "",
+  hostDisconnected: false,
+  copiedLink: false,
+  showRules: false,
+  showHistory: false,
+  selectedCardIds: [],
+  localError: "",
+  viewState: null, // Public state + myHand + mySeat received from Host
+};
+
+// ==================== HOST AUTHORITATIVE STATE ====================
+let hostState = null;
+let aiTimer = null;
+let trickEndTimer = null;
+
+function clearHostTimers() {
+  if (aiTimer) {
+    clearTimeout(aiTimer);
+    aiTimer = null;
+  }
+  if (trickEndTimer) {
+    clearTimeout(trickEndTimer);
+    trickEndTimer = null;
+  }
+}
+
+function initHostRoom(roomCode, hostName, playerCount) {
+  const seats = [];
+  for (let i = 0; i < playerCount; i++) {
+    if (i === 0) {
+      seats.push({
+        seat: 0,
+        name: hostName,
+        isHuman: true,
+        connected: true,
+        isHost: true,
+        clientId: "HOST",
+      });
+    } else {
+      seats.push({
+        seat: i,
+        name: `AI ${i + 1}`,
+        isHuman: false,
+        connected: false,
+        isHost: false,
+        clientId: null,
+      });
+    }
+  }
+
+  hostState = {
+    roomCode,
+    playerCount,
+    phase: "lobby", // lobby | declare | bury | play | trickEnd | handEnd | matchEnd
+    seats,
+    handNumber: 1,
+    levels: [2, 2],
+    declarerTeam: 0,
+    dealer: 0,
+    isFirstHand: true,
+    hands: Array.from({ length: playerCount }, () => []),
+    kitty: [],
+    declaration: null,
+    declareLog: [],
+    trumpSuit: null,
+    turn: 0,
+    trickPlays: [],
+    trickWinner: null,
+    trickHistory: [],
+    attackerPoints: 0,
+    handSummary: null,
+    statusMessage: "Waiting for players to join...",
+    toast: "",
+  };
+}
+
+function buildViewStateForSeat(hs, seatIdx) {
+  const cfg = getGameConfig(hs.playerCount);
+  const trumpRank = hs.levels[hs.declarerTeam];
+  return {
+    roomCode: hs.roomCode,
+    playerCount: hs.playerCount,
+    config: cfg,
+    phase: hs.phase,
+    mySeat: seatIdx,
+    isHost: seatIdx === 0,
+    myHand: hs.hands[seatIdx] || [],
+    seats: hs.seats.map((s) => ({
+      seat: s.seat,
+      name: s.name,
+      isHuman: s.isHuman,
+      connected: s.connected,
+      isHost: s.isHost,
+      cardCount: (hs.hands[s.seat] || []).length,
+    })),
+    handNumber: hs.handNumber,
+    levels: [...hs.levels],
+    declarerTeam: hs.declarerTeam,
+    dealer: hs.dealer,
+    trumpRank,
+    trumpSuit: hs.trumpSuit,
+    declaration: hs.declaration,
+    declareLog: hs.declareLog.slice(-5),
+    turn: hs.turn,
+    trickPlays: hs.trickPlays,
+    trickWinner: hs.trickWinner,
+    trickHistory: hs.trickHistory,
+    attackerPoints: hs.attackerPoints,
+    handSummary: hs.handSummary,
+    statusMessage: hs.statusMessage,
+    toast: hs.toast,
+  };
+}
+
+function broadcastHostState() {
+  if (!hostState) return;
+  // Update host UI directly
+  ui.viewState = buildViewStateForSeat(hostState, 0);
+  // Send tailored state (only their own hand!) to each connected human guest
+  for (const s of hostState.seats) {
+    if (s.isHuman && !s.isHost && s.connected && s.clientId) {
+      transport?.sendToGuest(s.clientId, {
+        type: "state",
+        state: buildViewStateForSeat(hostState, s.seat),
+      });
+    }
+  }
+  render();
+  scheduleHostAutomation();
+}
+
+function startHandOnHost(nextHandNum, nextLevels, nextDeclarerTeam, nextDealer, firstHandFlag) {
+  clearHostTimers();
+  const cfg = getGameConfig(hostState.playerCount);
+  const rank = nextLevels[nextDeclarerTeam];
+  const shuffled = shuffleDeck(createDeck(cfg.decks));
+  const hands = [];
+  for (let i = 0; i < hostState.playerCount; i++) {
+    hands.push(shuffled.slice(i * cfg.handSize, (i + 1) * cfg.handSize));
+  }
+  const kitty = shuffled.slice(hostState.playerCount * cfg.handSize);
+
+  // Let AI seats consider initial declaration
+  let decl = null;
+  const log = [];
+  for (const s of hostState.seats) {
+    if (!s.isHuman || !s.connected) {
+      const choice = chooseAiDeclaration(hands[s.seat], s.seat, rank, decl);
+      if (choice) {
+        decl = choice;
+        log.push(`${s.name} declared ${choice.label}`);
+      }
+    }
+  }
+
+  hostState.handNumber = nextHandNum;
+  hostState.levels = [...nextLevels];
+  hostState.declarerTeam = nextDeclarerTeam;
+  hostState.dealer = nextDealer;
+  hostState.isFirstHand = firstHandFlag;
+  hostState.hands = hands;
+  hostState.kitty = kitty;
+  hostState.declaration = decl;
+  hostState.declareLog = log;
+  hostState.trumpSuit = decl ? decl.suit : null;
+  hostState.phase = "declare";
+  hostState.turn = nextDealer;
+  hostState.trickPlays = [];
+  hostState.trickWinner = null;
+  hostState.trickHistory = [];
+  hostState.attackerPoints = 0;
+  hostState.handSummary = null;
+  hostState.statusMessage = decl
+    ? `${hostState.seats[decl.seat].name} declared ${decl.label}. Humans may overcall, or host can confirm trump.`
+    : `No declaration yet for rank ${rankLabel(rank)}. Declare a trump suit or host can pass to flip kitty.`;
+
+  ui.selectedCardIds = [];
+  ui.localError = "";
+  broadcastHostState();
+}
+
+function hostConfirmTrump() {
+  if (!hostState || hostState.phase !== "declare") return;
+  const cfg = getGameConfig(hostState.playerCount);
+  const rank = hostState.levels[hostState.declarerTeam];
+  let resolvedSuit;
+  let resolvedDealer = hostState.dealer;
+  let resolvedDeclarerTeam = hostState.declarerTeam;
+  let note = "";
+
+  if (hostState.declaration) {
+    resolvedSuit = hostState.declaration.suit;
+    if (hostState.isFirstHand) {
+      resolvedDealer = hostState.declaration.seat;
+      resolvedDeclarerTeam = seatTeam(hostState.declaration.seat);
+    }
+    note = `Trump is ${formatTrumpLabel(resolvedSuit, rank)} (by ${hostState.seats[hostState.declaration.seat].name}).`;
+  } else {
+    const flip = hostState.kitty.find((c) => c.suit !== "J");
+    resolvedSuit = flip ? flip.suit : "NT";
+    if (hostState.isFirstHand) {
+      resolvedDealer = 0;
+      resolvedDeclarerTeam = 0;
+    }
+    note = `No one declared — flipped ${flip ? formatCardShort(flip) : "Joker"} from kitty! Trump is ${formatTrumpLabel(resolvedSuit, rank)}.`;
+  }
+
+  hostState.trumpSuit = resolvedSuit;
+  hostState.dealer = resolvedDealer;
+  hostState.declarerTeam = resolvedDeclarerTeam;
+  hostState.hands[resolvedDealer] = [...hostState.hands[resolvedDealer], ...hostState.kitty];
+  hostState.kitty = [];
+
+  const dealerSeat = hostState.seats[resolvedDealer];
+  if (dealerSeat.isHuman && dealerSeat.connected) {
+    hostState.phase = "bury";
+    hostState.statusMessage = `${note} ${dealerSeat.name} is selecting ${cfg.kittySize} cards to bury.`;
+  } else {
+    const buried = chooseAiBury(hostState.hands[resolvedDealer], cfg.kittySize, resolvedSuit, rank);
+    const bIds = new Set(buried.map((c) => c.id));
+    hostState.hands[resolvedDealer] = hostState.hands[resolvedDealer].filter((c) => !bIds.has(c.id));
+    hostState.kitty = buried;
+    hostState.turn = resolvedDealer;
+    hostState.phase = "play";
+    hostState.statusMessage = `${note} ${dealerSeat.name} buried ${cfg.kittySize} cards and leads Trick 1.`;
+  }
+  broadcastHostState();
+}
+
+function hostExecutePlay(seat, cards) {
+  const rank = hostState.levels[hostState.declarerTeam];
+  const pIds = new Set(cards.map((c) => c.id));
+  hostState.hands[seat] = hostState.hands[seat].filter((c) => !pIds.has(c.id));
+  hostState.trickPlays = [...hostState.trickPlays, { seat, cards }];
+
+  if (hostState.trickPlays.length < hostState.playerCount) {
+    const nextSeat = (seat + 1) % hostState.playerCount;
+    hostState.turn = nextSeat;
+    const leadPat = analyzePlay(hostState.trickPlays[0].cards, hostState.trumpSuit, rank);
+    hostState.statusMessage = `${hostState.seats[nextSeat].name}'s turn — follow ${patternDescription(leadPat)}.`;
+  } else {
+    const res = resolveTrickWinner(hostState.trickPlays, hostState.trumpSuit, rank);
+    const pts = hostState.trickPlays.reduce((acc, p) => acc + sumPoints(p.cards), 0);
+    const attackerWon = seatTeam(res.winner) !== hostState.declarerTeam;
+    if (attackerWon) hostState.attackerPoints += pts;
+
+    const leadPat = analyzePlay(hostState.trickPlays[0].cards, hostState.trumpSuit, rank);
+    hostState.trickHistory = [
+      {
+        trickNumber: hostState.trickHistory.length + 1,
+        leader: hostState.trickPlays[0].seat,
+        plays: hostState.trickPlays,
+        winner: res.winner,
+        points: pts,
+        leadDesc: patternDescription(leadPat),
+      },
+      ...hostState.trickHistory,
+    ];
+    hostState.trickWinner = res.winner;
+    hostState.phase = "trickEnd";
+    hostState.statusMessage = `${hostState.seats[res.winner].name} won the trick${pts > 0 ? ` (+${pts} pts${attackerWon ? " to Attackers" : ""})` : ""}.`;
+  }
+  broadcastHostState();
+}
+
+function hostAdvanceAfterTrick() {
+  if (!hostState || hostState.phase !== "trickEnd") return;
+  clearHostTimers();
+  if (hostState.hands[0].length === 0) {
+    const lastWinningCardsCount = hostState.trickPlays[0]?.cards.length ?? 1;
+    const summary = scoreHand(
+      hostState.attackerPoints,
+      hostState.trickWinner,
+      lastWinningCardsCount,
+      hostState.kitty,
+      hostState.declarerTeam,
+      hostState.dealer,
+      hostState.levels,
+      hostState.playerCount
+    );
+    hostState.handSummary = summary;
+    hostState.phase = summary.matchWinner !== null ? "matchEnd" : "handEnd";
+    hostState.statusMessage = summary.declarerDefended
+      ? `Declarers defended (${summary.finalAttackerPoints} pts)! +${summary.levelDelta} level${summary.levelDelta > 1 ? "s" : ""}.`
+      : `Attackers took over with ${summary.finalAttackerPoints} pts!`;
+    broadcastHostState();
+    return;
+  }
+
+  const nextLeader = hostState.trickWinner;
+  hostState.trickPlays = [];
+  hostState.trickWinner = null;
+  hostState.turn = nextLeader;
+  hostState.phase = "play";
+  hostState.statusMessage = `${hostState.seats[nextLeader].name} leads the next trick.`;
+  broadcastHostState();
+}
+
+function scheduleHostAutomation() {
+  if (!hostState) return;
+  clearHostTimers();
+
+  if (hostState.phase === "trickEnd") {
+    trickEndTimer = setTimeout(() => {
+      hostAdvanceAfterTrick();
+    }, 1250);
+    return;
+  }
+
+  if (hostState.phase === "bury") {
+    const dealerSeat = hostState.seats[hostState.dealer];
+    if (!dealerSeat.isHuman || !dealerSeat.connected) {
+      aiTimer = setTimeout(() => {
+        const cfg = getGameConfig(hostState.playerCount);
+        const rank = hostState.levels[hostState.declarerTeam];
+        const buried = chooseAiBury(
+          hostState.hands[hostState.dealer],
+          cfg.kittySize,
+          hostState.trumpSuit,
+          rank
+        );
+        const bIds = new Set(buried.map((c) => c.id));
+        hostState.hands[hostState.dealer] = hostState.hands[hostState.dealer].filter(
+          (c) => !bIds.has(c.id)
+        );
+        hostState.kitty = buried;
+        hostState.turn = hostState.dealer;
+        hostState.phase = "play";
+        hostState.statusMessage = `${dealerSeat.name} (AI) buried ${cfg.kittySize} cards and leads Trick 1.`;
+        broadcastHostState();
+      }, 450);
+    }
+    return;
+  }
+
+  if (hostState.phase === "play") {
+    const seatObj = hostState.seats[hostState.turn];
+    if (!seatObj.isHuman || !seatObj.connected) {
+      aiTimer = setTimeout(() => {
+        const rank = hostState.levels[hostState.declarerTeam];
+        const cards = chooseAiPlay(
+          hostState.turn,
+          hostState.hands[hostState.turn],
+          hostState.trickPlays,
+          hostState.trumpSuit,
+          rank,
+          hostState.playerCount
+        );
+        hostExecutePlay(hostState.turn, cards);
+      }, 480);
+    }
+  }
+}
+
+function sendErrorToSeat(seatIdx, message) {
+  if (seatIdx === 0) {
+    ui.localError = message;
+    render();
+  } else {
+    const s = hostState.seats[seatIdx];
+    if (s && s.clientId) {
+      transport?.sendToGuest(s.clientId, { type: "error", message });
+    }
+  }
+}
+
+function handleSeatIntent(seatIdx, intent) {
+  if (!hostState) return;
+  const rank = hostState.levels[hostState.declarerTeam];
+  const cfg = getGameConfig(hostState.playerCount);
+
+  if (intent.type === "declare" && hostState.phase === "declare") {
+    const opts = getLegalDeclarations(
+      hostState.hands[seatIdx],
+      seatIdx,
+      rank,
+      hostState.declaration
+    );
+    const match = opts.find(
+      (o) => o.suit === intent.suit && o.strength === intent.strength
+    );
+    if (!match) {
+      sendErrorToSeat(seatIdx, "That declaration is no longer legal.");
+      return;
+    }
+    hostState.declaration = match;
+    hostState.trumpSuit = match.suit;
+    hostState.declareLog.push(`${hostState.seats[seatIdx].name} declared ${match.label}`);
+    // Let AI seats check for stronger overcall
+    for (const s of hostState.seats) {
+      if (!s.isHuman || !s.connected) {
+        const aiOver = chooseAiDeclaration(hostState.hands[s.seat], s.seat, rank, hostState.declaration);
+        if (aiOver && aiOver.strength > hostState.declaration.strength) {
+          hostState.declaration = aiOver;
+          hostState.trumpSuit = aiOver.suit;
+          hostState.declareLog.push(`${s.name} overcalled with ${aiOver.label}`);
+        }
+      }
+    }
+    hostState.statusMessage = `${hostState.seats[hostState.declaration.seat].name} holds trump (${hostState.declaration.label}).`;
+    broadcastHostState();
+    return;
+  }
+
+  if (intent.type === "confirmTrump" && seatIdx === 0 && hostState.phase === "declare") {
+    hostConfirmTrump();
+    return;
+  }
+
+  if (intent.type === "bury" && hostState.phase === "bury" && seatIdx === hostState.dealer) {
+    const ids = new Set(intent.cardIds || []);
+    const selected = hostState.hands[seatIdx].filter((c) => ids.has(c.id));
+    if (selected.length !== cfg.kittySize) {
+      sendErrorToSeat(seatIdx, `Select exactly ${cfg.kittySize} cards to bury.`);
+      return;
+    }
+    hostState.hands[seatIdx] = hostState.hands[seatIdx].filter((c) => !ids.has(c.id));
+    hostState.kitty = selected;
+    hostState.turn = seatIdx;
+    hostState.phase = "play";
+    hostState.statusMessage = `${hostState.seats[seatIdx].name} buried ${cfg.kittySize} cards and leads Trick 1.`;
+    if (seatIdx === 0) ui.selectedCardIds = [];
+    broadcastHostState();
+    return;
+  }
+
+  if (intent.type === "play" && hostState.phase === "play" && seatIdx === hostState.turn) {
+    const ids = new Set(intent.cardIds || []);
+    const selected = hostState.hands[seatIdx].filter((c) => ids.has(c.id));
+    const leadPat =
+      hostState.trickPlays.length === 0
+        ? null
+        : analyzePlay(hostState.trickPlays[0].cards, hostState.trumpSuit, rank);
+    const val = validatePlay(selected, hostState.hands[seatIdx], leadPat, hostState.trumpSuit, rank);
+    if (!val.valid) {
+      sendErrorToSeat(seatIdx, val.reason || "Illegal play.");
+      return;
+    }
+    if (seatIdx === 0) {
+      ui.selectedCardIds = [];
+      ui.localError = "";
+    }
+    hostExecutePlay(seatIdx, selected);
+    return;
+  }
+
+  if (intent.type === "nextTrick" && hostState.phase === "trickEnd") {
+    hostAdvanceAfterTrick();
+    return;
+  }
+
+  if (intent.type === "startGame" && seatIdx === 0 && hostState.phase === "lobby") {
+    startHandOnHost(1, [2, 2], 0, 0, true);
+    return;
+  }
+
+  if (intent.type === "nextHand" && seatIdx === 0 && hostState.phase === "handEnd" && hostState.handSummary) {
+    const s = hostState.handSummary;
+    startHandOnHost(hostState.handNumber + 1, s.newLevels, s.newDeclarerTeam, s.newDealer, false);
+    return;
+  }
+
+  if (intent.type === "newMatch" && seatIdx === 0) {
+    startHandOnHost(1, [2, 2], 0, 0, true);
+  }
+}
+
+function handleGuestJoinOnHost(clientId, nameRaw) {
+  if (!hostState) return;
+  const cleanName = String(nameRaw || "Player").trim().slice(0, 20) || "Player";
+  const lower = cleanName.toLowerCase();
+
+  // 1. Check if rejoining an existing human seat with the same name!
+  const existing = hostState.seats.find(
+    (s) => s.isHuman && !s.isHost && s.name.toLowerCase() === lower
+  );
+  if (existing) {
+    existing.connected = true;
+    existing.clientId = clientId;
+    hostState.toast = `${existing.name} rejoined seat ${existing.seat + 1}!`;
+    broadcastHostState();
+    return;
+  }
+
+  // 2. Otherwise, assign first empty (non-human) seat
+  const openSeat = hostState.seats.find((s) => !s.isHuman);
+  if (!openSeat) {
+    transport?.sendToGuest(clientId, {
+      type: "error",
+      message: "Room is full. (If you were disconnected, rejoin with your exact previous name.)",
+    });
+    return;
+  }
+
+  openSeat.isHuman = true;
+  openSeat.connected = true;
+  openSeat.name = cleanName;
+  openSeat.clientId = clientId;
+  hostState.toast = `${cleanName} joined seat ${openSeat.seat + 1}!`;
+  broadcastHostState();
+}
+
+function handleGuestDisconnectOnHost(clientId) {
+  if (!hostState) return;
+  const seat = hostState.seats.find((s) => s.clientId === clientId);
+  if (!seat) return;
+  seat.connected = false;
+  seat.clientId = null;
+  if (hostState.phase === "lobby") {
+    // In lobby, free the seat back to AI
+    seat.isHuman = false;
+    seat.name = `AI ${seat.seat + 1}`;
+    hostState.toast = `Player left seat ${seat.seat + 1}.`;
+  } else {
+    hostState.toast = `${seat.name} disconnected — AI is playing their seat until they rejoin.`;
+  }
+  broadcastHostState();
+}
+
+// ==================== ROOM ACTIONS ====================
+function sendIntent(intent) {
+  ui.localError = "";
+  if (role === "host") {
+    handleSeatIntent(0, intent);
+  } else if (role === "guest") {
+    transport?.sendToHost({ type: "intent", intent });
+  }
+}
+
+function createRoom() {
+  const name = ui.playerName.trim();
+  if (!name) {
+    ui.homeError = "Enter your name first.";
+    render();
+    return;
+  }
+  localStorage.setItem("tractor_player_name", name);
+  const code = generateRoomCode();
+  ui.homeError = "";
+  ui.connectingMsg = `Creating room ${code}...`;
+  ui.hostDisconnected = false;
+  render();
+
+  role = "host";
+  initHostRoom(code, name, ui.selectedPlayerCount);
+
+  transport = createHostTransport(transportMode, code, {
+    onReady() {
+      ui.connectingMsg = "";
+      ui.screen = "room";
+      broadcastHostState();
+    },
+    onGuestConnect() {
+      // Wait for guest's "join" hello with their name
+    },
+    onGuestMessage(clientId, msg) {
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "join") {
+        handleGuestJoinOnHost(clientId, msg.name);
+      } else if (msg.type === "intent") {
+        const seat = hostState?.seats.find((s) => s.clientId === clientId);
+        if (seat) handleSeatIntent(seat.seat, msg.intent);
+      }
+    },
+    onGuestDisconnect(clientId) {
+      handleGuestDisconnectOnHost(clientId);
+    },
+    onError(errMsg) {
+      ui.connectingMsg = "";
+      ui.homeError = errMsg;
+      if (ui.screen !== "room") {
+        leaveRoom(false);
+      } else {
+        ui.localError = errMsg;
+        render();
+      }
+    },
+  });
+}
+
+function joinRoom() {
+  const name = ui.playerName.trim();
+  const code = ui.joinCode.trim().toUpperCase();
+  if (!name) {
+    ui.homeError = "Enter your name first.";
+    render();
+    return;
+  }
+  if (!code) {
+    ui.homeError = "Enter a room code.";
+    render();
+    return;
+  }
+  localStorage.setItem("tractor_player_name", name);
+  ui.homeError = "";
+  ui.connectingMsg = `Joining room ${code}...`;
+  ui.hostDisconnected = false;
+  render();
+
+  role = "guest";
+  transport = createGuestTransport(transportMode, code, {
+    onConnected() {
+      transport.sendToHost({ type: "join", name });
+    },
+    onHostMessage(msg) {
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "state") {
+        ui.connectingMsg = "";
+        ui.screen = "room";
+        ui.viewState = msg.state;
+        // Prune selected cards no longer in hand
+        const handIds = new Set((msg.state.myHand || []).map((c) => c.id));
+        ui.selectedCardIds = ui.selectedCardIds.filter((id) => handIds.has(id));
+        render();
+      } else if (msg.type === "error") {
+        if (ui.screen !== "room") {
+          ui.connectingMsg = "";
+          ui.homeError = msg.message;
+          leaveRoom(false);
+        } else {
+          ui.localError = msg.message;
+          render();
+        }
+      }
+    },
+    onHostDisconnect() {
+      ui.hostDisconnected = true;
+      ui.connectingMsg = "";
+      render();
+    },
+    onError(errMsg) {
+      ui.connectingMsg = "";
+      ui.homeError = errMsg;
+      if (ui.screen !== "room") {
+        leaveRoom(false);
+      } else {
+        ui.localError = errMsg;
+        render();
+      }
+    },
+  });
+}
+
+function leaveRoom(clearErrors = true) {
+  clearHostTimers();
+  transport?.close();
+  transport = null;
+  role = null;
+  hostState = null;
+  ui.screen = "home";
+  ui.viewState = null;
+  ui.selectedCardIds = [];
+  ui.hostDisconnected = false;
+  if (clearErrors) {
+    ui.homeError = "";
+    ui.localError = "";
+  }
+  render();
+}
+
+// ==================== CARD & UI RENDERERS ====================
+function renderCardHtml(card, isTrump, { compact = false, selected = false, interactive = false } = {}) {
+  const isRed = card.suit === "H" || card.suit === "D" || card.rank === 16;
+  const isBlue = card.rank === 15;
+  const inkCls = isRed ? "card-ink-red" : isBlue ? "card-ink-blue" : "card-ink-black";
+  const suitSym = card.suit === "J" ? (card.rank === 16 ? "★" : "☆") : SUIT_SYMBOLS[card.suit];
+  const rText = rankLabel(card.rank);
+  const pts = cardPoints(card);
+  const classes = [
+    "card",
+    inkCls,
+    compact ? "compact" : "",
+    isTrump ? "trump" : "",
+    selected ? "selected" : "",
+    interactive ? "interactive" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  return `
+    <div class="${classes}" ${interactive ? `data-card-id="${card.id}"` : ""}>
+      <div class="card-top">
+        <div class="card-rank-col">
+          <span class="card-rank">${rText}</span>
+          <span class="card-suit-sm">${suitSym}</span>
+        </div>
+        ${isTrump ? '<span class="card-trump-t">T</span>' : ""}
+      </div>
+      <div class="card-center">${suitSym}</div>
+      <div class="card-bottom">
+        ${pts > 0 ? `<span class="card-pts">+${pts}</span>` : "<span></span>"}
+        <span style="font-size:${compact ? 9 : 10}px;font-weight:600;opacity:0.7">${rText}</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderRulesPanel() {
+  return `
+    <div class="panel">
+      <div style="font-weight:700;margin-bottom:8px">How to Play Tractor (拖拉机 · Sheng Ji)</div>
+      <div class="rules-grid">
+        <div>
+          <strong>Players & Decks:</strong> Supports 4, 6, 8, 10, or 12 players (two alternating teams,
+          decks = players / 2):<br/>
+          • 4p (2 decks): 25/hand, 8 kitty, 80 pts to take over<br/>
+          • 6p (3 decks): 26/hand, 6 kitty, 120 pts to take over<br/>
+          • 8p (4 decks): 26/hand, 8 kitty, 160 pts to take over<br/>
+          • 10p (5 decks): 26/hand, 10 kitty, 200 pts to take over<br/>
+          • 12p (6 decks): 26/hand, 12 kitty, 240 pts to take over
+        </div>
+        <div>
+          <strong>Trump Hierarchy:</strong> Current declarer level is the trump rank. Highest to lowest:
+          Big Joker &gt; Small Joker &gt; Trump-suit rank &gt; Off-suit rank cards (tie goes to first
+          played) &gt; Trump suit A down to 3. Off-suit trump-rank cards count as trumps.
+        </div>
+        <div>
+          <strong>Plays & Following:</strong> Lead a Single, identical Pair (2 identical cards), or
+          Tractor (2+ consecutive pairs in the same suit; gaps left by the trump rank are bridged).
+          Must follow suit and match pairs/tractors if held. When void, ruff with trumps of the exact
+          same format. <em>Simplification:</em> Multi-unit Throws (甩牌) are omitted.
+        </div>
+        <div>
+          <strong>Points & Levelling:</strong> 5 = 5 pts, 10 = 10 pts, K = 10 pts. Attackers collect
+          points. If attackers win the final trick, buried kitty points are added × (2 × winning card
+          count: Single ×2, Pair ×4, 2-Tractor ×8). Below threshold declarers advance (+3 at 0 pts, +2
+          below half-threshold, +1 otherwise); at/above threshold attackers take over and advance +1
+          level per 20% of deck points above threshold.
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderHome() {
+  const cfg = getGameConfig(ui.selectedPlayerCount);
+  const modeLabel =
+    transportMode === "ws" ? "LAN / WebSocket Server" : "Online P2P (PeerJS)";
+
+  appEl.innerHTML = `
+    <div class="container">
+      <div class="panel header-bar">
+        <div class="title-row">
+          <h1>Tractor Online (拖拉机 · Sheng Ji)</h1>
+          <span class="mode-pill"><span class="mode-dot"></span>${modeLabel}</span>
+        </div>
+        <button class="btn-quiet" id="btn-toggle-rules">${ui.showRules ? "Hide Rules" : "Rules"}</button>
+      </div>
+
+      ${ui.showRules ? renderRulesPanel() : ""}
+
+      <div class="panel">
+        <label class="field-label" for="input-name">Your Name</label>
+        <input type="text" id="input-name" placeholder="Enter your name (e.g. Hugo)" value="${escapeHtml(ui.playerName)}" maxlength="20" />
+      </div>
+
+      ${ui.homeError ? `<div class="banner-alert"><span>${escapeHtml(ui.homeError)}</span></div>` : ""}
+      ${ui.connectingMsg ? `<div class="panel"><strong>${escapeHtml(ui.connectingMsg)}</strong></div>` : ""}
+
+      <div class="lobby-grid">
+        <div class="panel lobby-card">
+          <h2>Create a Room</h2>
+          <div>
+            <label class="field-label" for="select-players">Player Count</label>
+            <select id="select-players">
+              ${VALID_PLAYER_COUNTS.map((n) => `<option value="${n}" ${n === ui.selectedPlayerCount ? "selected" : ""}>${n} Players (${n / 2} Decks)</option>`).join("")}
+            </select>
+            <div class="muted" style="margin-top:6px">
+              ${cfg.decks} decks (${cfg.totalCards} cards) · ${cfg.handSize} cards/player · ${cfg.kittySize}-card kitty · ${cfg.takeOverThreshold}/${cfg.totalPoints} pts to take over
+            </div>
+          </div>
+          <button class="btn-primary" id="btn-create" ${ui.connectingMsg ? "disabled" : ""}>Create Room</button>
+        </div>
+
+        <div class="panel lobby-card">
+          <h2>Join a Room</h2>
+          <div>
+            <label class="field-label" for="input-code">Room Code</label>
+            <input type="text" id="input-code" placeholder="e.g. ABCD23" value="${escapeHtml(ui.joinCode)}" maxlength="10" style="text-transform:uppercase;font-family:var(--font-mono)" />
+            <div class="muted" style="margin-top:6px">
+              Paste a 6-character code or open a friend's invite link. Rejoin a dropped seat using your same name.
+            </div>
+          </div>
+          <button class="btn-primary" id="btn-join" ${ui.connectingMsg ? "disabled" : ""}>Join Room</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById("btn-toggle-rules")?.addEventListener("click", () => {
+    ui.showRules = !ui.showRules;
+    render();
+  });
+  document.getElementById("input-name")?.addEventListener("input", (e) => {
+    ui.playerName = e.target.value;
+  });
+  document.getElementById("select-players")?.addEventListener("change", (e) => {
+    ui.selectedPlayerCount = Number(e.target.value);
+    render();
+  });
+  document.getElementById("input-code")?.addEventListener("input", (e) => {
+    ui.joinCode = e.target.value.toUpperCase();
+  });
+  document.getElementById("btn-create")?.addEventListener("click", createRoom);
+  document.getElementById("btn-join")?.addEventListener("click", joinRoom);
+}
+
+function renderRoomLobby(st) {
+  const shareUrl = getShareUrl(st.roomCode);
+  const modeLabel =
+    transportMode === "ws" ? "LAN / WebSocket Server" : "Online P2P (PeerJS)";
+
+  appEl.innerHTML = `
+    <div class="container">
+      <div class="panel header-bar">
+        <div class="title-row">
+          <h1>Room <span class="mono">${escapeHtml(st.roomCode)}</span></h1>
+          <span class="mode-pill"><span class="mode-dot"></span>${modeLabel}</span>
+          <span class="muted">${st.playerCount} Players · ${st.config.decks} Decks</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn-quiet" id="btn-copy-link">${ui.copiedLink ? "Copied Invite Link!" : "Copy Invite Link"}</button>
+          <button class="btn-quiet" id="btn-toggle-rules">${ui.showRules ? "Hide Rules" : "Rules"}</button>
+          <button class="btn-danger" id="btn-leave">Leave</button>
+        </div>
+      </div>
+
+      ${ui.hostDisconnected ? `
+        <div class="banner-alert">
+          <span>Host disconnected — this room has ended.</span>
+          <button class="btn-quiet" id="btn-back-home">Back to Lobby</button>
+        </div>
+      ` : ""}
+
+      ${ui.showRules ? renderRulesPanel() : ""}
+
+      <div class="panel">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+          <div>
+            <strong>Seats (Alternating Teams)</strong>
+            <div class="muted">Share link: <span class="mono">${escapeHtml(shareUrl)}</span></div>
+          </div>
+          ${st.isHost ? `<button class="btn-primary" id="btn-start-game">Start Game (Fill Empty with AI)</button>` : `<span class="muted">Waiting for host to start...</span>`}
+        </div>
+        <div class="seat-grid">
+          ${st.seats.map((s) => `
+            <div class="seat-item">
+              <div>
+                <strong>Seat ${s.seat + 1}: ${escapeHtml(s.name)}</strong>
+                ${s.seat === st.mySeat ? ' <span class="muted">(You)</span>' : ""}
+                ${s.isHost ? ' <span class="muted">★ Host</span>' : ""}
+              </div>
+              <span class="team-tag ${seatTeam(s.seat) === 0 ? "team-a" : "team-b"}">
+                ${seatTeam(s.seat) === 0 ? "Team A" : "Team B"}
+              </span>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById("btn-copy-link")?.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      ui.copiedLink = true;
+      render();
+      setTimeout(() => {
+        ui.copiedLink = false;
+        render();
+      }, 2000);
+    } catch {
+      window.prompt("Copy invite link:", shareUrl);
+    }
+  });
+  document.getElementById("btn-toggle-rules")?.addEventListener("click", () => {
+    ui.showRules = !ui.showRules;
+    render();
+  });
+  document.getElementById("btn-leave")?.addEventListener("click", () => leaveRoom(true));
+  document.getElementById("btn-back-home")?.addEventListener("click", () => leaveRoom(true));
+  document.getElementById("btn-start-game")?.addEventListener("click", () => {
+    sendIntent({ type: "startGame" });
+  });
+}
+
+function renderGame(st) {
+  const myTeam = seatTeam(st.mySeat);
+  const sortedHand = sortHand(st.myHand || [], st.trumpSuit, st.trumpRank);
+  const currentLeadPat =
+    st.trickPlays.length > 0 && st.trumpSuit
+      ? analyzePlay(st.trickPlays[0].cards, st.trumpSuit, st.trumpRank)
+      : null;
+  const currentWinner =
+    st.trickPlays.length > 0 && st.trumpSuit
+      ? resolveTrickWinner(st.trickPlays, st.trumpSuit, st.trumpRank).winner
+      : null;
+  const activeWinner = st.phase === "trickEnd" ? st.trickWinner : currentWinner;
+
+  const myDeclOptions =
+    st.phase === "declare"
+      ? getLegalDeclarations(st.myHand || [], st.mySeat, st.trumpRank, st.declaration)
+      : [];
+
+  const playMap = new Map();
+  for (const p of st.trickPlays) playMap.set(p.seat, p.cards);
+
+  // Order other seats starting from (mySeat + 1) % playerCount
+  const otherSeats = [];
+  for (let i = 1; i < st.playerCount; i++) {
+    otherSeats.push(st.seats[(st.mySeat + i) % st.playerCount]);
+  }
+  const mySeatObj = st.seats[st.mySeat];
+
+  const renderSeatBlock = (s) => {
+    const isAct = st.phase === "play" && st.turn === s.seat;
+    const isWin = activeWinner === s.seat;
+    const played = playMap.get(s.seat) || [];
+    const tLabel = seatTeam(s.seat) === 0 ? "A" : "B";
+    return `
+      <div class="table-seat">
+        <div class="seat-badge ${isWin ? "winner" : isAct ? "active" : ""}">
+          <div class="seat-name">${escapeHtml(s.name)}${s.seat === st.mySeat ? " (You)" : ""}</div>
+          <div class="seat-meta">
+            <span>T${tLabel} · ${s.cardCount}</span>
+            ${st.dealer === s.seat ? '<span class="mini-pill pill-dealer">Dealer</span>' : ""}
+            ${st.dealer !== s.seat && seatTeam(s.seat) === st.declarerTeam ? '<span class="mini-pill pill-declarer">Decl</span>' : ""}
+            ${!s.isHuman ? '<span class="mini-pill pill-ai">AI</span>' : ""}
+            ${s.isHuman && !s.connected ? '<span class="mini-pill pill-offline">AI (Off)</span>' : ""}
+          </div>
+        </div>
+        ${st.phase === "play" || st.phase === "trickEnd" ? `
+          <div class="played-cards-wrap ${isWin && played.length ? "winner-glow" : ""}">
+            ${played.map((c, idx) => `<div style="margin-left:${idx === 0 ? 0 : -14}px">${renderCardHtml(c, effectiveSuit(c, st.trumpSuit, st.trumpRank) === "T", { compact: true })}</div>`).join("")}
+          </div>
+        ` : ""}
+      </div>
+    `;
+  };
+
+  const progressPct = Math.min(100, (st.attackerPoints / st.config.takeOverThreshold) * 100);
+  const selectedPts =
+    st.phase === "bury"
+      ? sumPoints((st.myHand || []).filter((c) => ui.selectedCardIds.includes(c.id)))
+      : 0;
+  const trickPts = st.trickPlays.reduce((acc, p) => acc + sumPoints(p.cards), 0);
+  const canInteractHand =
+    (st.phase === "bury" && st.dealer === st.mySeat) ||
+    (st.phase === "play" && st.turn === st.mySeat);
+
+  appEl.innerHTML = `
+    <div class="container">
+      <!-- HEADER & SCOREBOARD -->
+      <div class="panel header-bar">
+        <div class="title-row">
+          <h1>Tractor · <span class="mono">${escapeHtml(st.roomCode)}</span></h1>
+          <span class="muted">Hand ${st.handNumber} · Trick ${Math.min(st.trickHistory.length + (st.phase === "play" ? 1 : 0), st.config.handSize)}</span>
+        </div>
+
+        <div class="scoreboard">
+          <div class="score-item">
+            <span class="score-label">Team A ${myTeam === 0 ? "(You)" : ""} · ${st.declarerTeam === 0 ? "Declarer" : "Attacker"}</span>
+            <span class="score-val mono">Level ${st.levels[0] > 14 ? "WIN" : rankLabel(st.levels[0])}</span>
+          </div>
+          <div class="divider-v"></div>
+          <div class="score-item">
+            <span class="score-label">Team B ${myTeam === 1 ? "(You)" : ""} · ${st.declarerTeam === 1 ? "Declarer" : "Attacker"}</span>
+            <span class="score-val mono">Level ${st.levels[1] > 14 ? "WIN" : rankLabel(st.levels[1])}</span>
+          </div>
+          <div class="divider-v"></div>
+          <div class="score-item">
+            <span class="score-label">Trump</span>
+            <span class="score-val" style="color:${st.trumpSuit === "H" || st.trumpSuit === "D" ? "var(--danger)" : "var(--text-primary)"}">
+              ${formatTrumpLabel(st.trumpSuit, st.trumpRank)}
+            </span>
+          </div>
+          <div class="divider-v"></div>
+          <div class="score-item">
+            <div style="display:flex;justify-content:space-between;font-size:11px;gap:8px">
+              <span class="score-label">Attacker Pts</span>
+              <span class="mono" style="font-weight:700">${st.attackerPoints} / ${st.config.takeOverThreshold}</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill ${st.attackerPoints >= st.config.takeOverThreshold ? "warn" : ""}" style="width:${progressPct}%"></div>
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn-quiet" id="btn-toggle-rules">${ui.showRules ? "Hide Rules" : "Rules"}</button>
+          <button class="btn-quiet" id="btn-toggle-history">${ui.showHistory ? "Hide History" : `History (${st.trickHistory.length})`}</button>
+          ${st.isHost ? '<button class="btn-quiet" id="btn-new-match">New Match</button>' : ""}
+          <button class="btn-danger" id="btn-leave">Leave</button>
+        </div>
+      </div>
+
+      ${ui.hostDisconnected ? `
+        <div class="banner-alert">
+          <span>Host disconnected — this room has ended.</span>
+          <button class="btn-quiet" id="btn-back-home">Back to Lobby</button>
+        </div>
+      ` : ""}
+
+      ${st.toast ? `<div class="panel" style="padding:8px 14px;font-size:12px;color:var(--text-secondary)">${escapeHtml(st.toast)}</div>` : ""}
+
+      ${ui.showRules ? renderRulesPanel() : ""}
+
+      ${ui.showHistory ? `
+        <div class="panel">
+          <div style="font-weight:700;font-size:13px;margin-bottom:8px">Trick History</div>
+          ${st.trickHistory.length === 0 ? '<div class="muted">No completed tricks yet.</div>' : `
+            <div class="history-list">
+              ${st.trickHistory.map((rec) => `
+                <div class="history-row">
+                  <strong>#${rec.trickNumber} · ${escapeHtml(rec.leadDesc)}</strong>
+                  <div class="mono" style="display:flex;flex-wrap:wrap;gap:8px;color:var(--text-secondary)">
+                    ${rec.plays.map((p) => `<span style="${p.seat === rec.winner ? "font-weight:700;color:var(--text-primary)" : ""}">${escapeHtml(st.seats[p.seat].name)}: ${p.cards.map(formatCardShort).join(" ")}</span>`).join("")}
+                  </div>
+                  <span>Won by <strong>${escapeHtml(st.seats[rec.winner].name)}</strong> ${rec.points > 0 ? `(+${rec.points})` : ""}</span>
+                </div>
+              `).join("")}
+            </div>
+          `}
+        </div>
+      ` : ""}
+
+      <!-- FELT TABLE -->
+      <div class="felt-table">
+        <div class="other-seats-grid">
+          ${otherSeats.map(renderSeatBlock).join("")}
+        </div>
+
+        <div class="center-zone">
+          ${st.phase === "declare" ? `
+            <div class="overlay-box">
+              <div style="font-size:15px;font-weight:700">Declare Trump · Rank ${rankLabel(st.trumpRank)}</div>
+              <div style="font-size:12px;opacity:0.85">
+                ${st.declaration ? `Current: ${escapeHtml(st.seats[st.declaration.seat].name)} declared ${escapeHtml(st.declaration.label)}` : "No declaration yet."}
+              </div>
+              ${st.declareLog.length > 0 ? `<div style="font-size:11px;color:#fde68a">${st.declareLog.map(escapeHtml).join(" · ")}</div>` : ""}
+              <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:4px">
+                ${myDeclOptions.map((o, i) => `
+                  <button class="btn-gold" data-decl-idx="${i}">
+                    ${st.declaration ? "Overcall" : "Declare"} ${escapeHtml(o.label)}
+                  </button>
+                `).join("")}
+                ${st.isHost ? `
+                  <button class="btn-primary" id="btn-confirm-trump">
+                    ${st.declaration ? "Confirm Trump & Deal Kitty" : "Pass (Flip Kitty)"}
+                  </button>
+                ` : '<span style="font-size:12px;opacity:0.8">Waiting for host to confirm trump...</span>'}
+              </div>
+            </div>
+          ` : ""}
+
+          ${st.phase === "bury" ? `
+            <div class="overlay-box">
+              <div style="font-size:15px;font-weight:700">
+                ${st.dealer === st.mySeat ? `Bury ${st.config.kittySize} Cards in the Kitty` : `${escapeHtml(st.seats[st.dealer].name)} is burying ${st.config.kittySize} cards...`}
+              </div>
+              ${st.dealer === st.mySeat ? `
+                <div style="font-size:12px;opacity:0.85">
+                  Selected: <strong style="color:#fde68a">${ui.selectedCardIds.length} / ${st.config.kittySize}</strong> (${selectedPts} pts)
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
+                  <button class="btn-gold" id="btn-confirm-bury" ${ui.selectedCardIds.length !== st.config.kittySize ? "disabled" : ""}>
+                    Bury ${st.config.kittySize} Cards
+                  </button>
+                  <button class="btn-quiet" id="btn-auto-bury">Auto-Pick ${st.config.kittySize}</button>
+                </div>
+              ` : ""}
+            </div>
+          ` : ""}
+
+          ${st.phase === "play" || st.phase === "trickEnd" ? `
+            ${currentLeadPat ? `
+              <div class="lead-pill">
+                Lead: <strong>${escapeHtml(patternDescription(currentLeadPat))}</strong>
+                ${trickPts > 0 ? `<span style="color:#86efac;margin-left:8px;font-weight:700">+${trickPts} pts on table</span>` : ""}
+              </div>
+            ` : `<div style="font-size:12px;opacity:0.8">Waiting for ${escapeHtml(st.seats[st.turn].name)} to lead...</div>`}
+            ${st.phase === "trickEnd" && st.trickWinner !== null ? `
+              <button class="btn-gold" id="btn-next-trick">${escapeHtml(st.seats[st.trickWinner].name)} wins trick → Next</button>
+            ` : ""}
+          ` : ""}
+
+          ${(st.phase === "handEnd" || st.phase === "matchEnd") && st.handSummary ? `
+            <div class="overlay-box">
+              <div style="font-size:16px;font-weight:700">
+                ${st.handSummary.matchWinner !== null
+                  ? `Match Over! Team ${st.handSummary.matchWinner === 0 ? "A" : "B"} Passed Ace!`
+                  : st.handSummary.declarerDefended
+                  ? `Declarers Defended! (+${st.handSummary.levelDelta} Level${st.handSummary.levelDelta > 1 ? "s" : ""})`
+                  : `Attackers Took Over!${st.handSummary.levelDelta > 0 ? ` (+${st.handSummary.levelDelta} Level${st.handSummary.levelDelta > 1 ? "s" : ""})` : ""}`}
+              </div>
+              <div style="font-size:12px;opacity:0.9">
+                Trick Pts: <strong>${st.handSummary.trickAttackerPoints}</strong> ·
+                Kitty: <strong>${st.handSummary.kittyPoints} pts</strong>
+                ${st.handSummary.kittyMultiplier > 0 ? ` × ${st.handSummary.kittyMultiplier} = +${st.handSummary.kittyBonus}` : " (defended)"} ·
+                Total: <strong style="color:#fde68a">${st.handSummary.finalAttackerPoints} / ${st.handSummary.takeOverThreshold}</strong>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:4px;margin:4px 0">
+                ${st.handSummary.kitty.map((c) => renderCardHtml(c, effectiveSuit(c, st.trumpSuit, st.trumpRank) === "T", { compact: true })).join("")}
+              </div>
+              ${st.isHost ? `
+                <button class="btn-gold" id="btn-next-hand">
+                  ${st.phase === "handEnd" ? `Deal Hand ${st.handNumber + 1}` : "Start New Match"}
+                </button>
+              ` : '<span style="font-size:12px;opacity:0.8">Waiting for host to deal next hand...</span>'}
+            </div>
+          ` : ""}
+        </div>
+
+        <div style="display:flex;justify-content:center">
+          ${renderSeatBlock(mySeatObj)}
+        </div>
+      </div>
+
+      <!-- ACTION BAR -->
+      <div class="panel action-bar" style="${ui.localError ? "border-color:var(--danger)" : ""}">
+        <div>
+          <div class="${ui.localError ? "error-text" : "status-text"}">
+            ${escapeHtml(ui.localError || st.statusMessage)}
+          </div>
+          ${canInteractHand && ui.selectedCardIds.length > 0 ? `<div class="muted">${ui.selectedCardIds.length} card${ui.selectedCardIds.length > 1 ? "s" : ""} selected</div>` : ""}
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${st.phase === "play" && st.turn === st.mySeat ? `
+            <button class="btn-quiet" id="btn-hint">Hint</button>
+            <button class="btn-quiet" id="btn-clear" ${ui.selectedCardIds.length === 0 ? "disabled" : ""}>Clear</button>
+            <button class="btn-primary" id="btn-play" ${ui.selectedCardIds.length === 0 ? "disabled" : ""}>
+              Play${ui.selectedCardIds.length > 0 ? ` (${ui.selectedCardIds.length})` : ""}
+            </button>
+          ` : ""}
+          ${st.phase === "bury" && st.dealer === st.mySeat ? `
+            <button class="btn-quiet" id="btn-clear" ${ui.selectedCardIds.length === 0 ? "disabled" : ""}>Clear (${ui.selectedCardIds.length}/${st.config.kittySize})</button>
+          ` : ""}
+        </div>
+      </div>
+
+      <!-- MY HAND -->
+      <div class="panel hand-tray">
+        <div class="hand-row" style="justify-content:${sortedHand.length <= 14 ? "center" : "flex-start"}">
+          ${sortedHand.map((card, idx) => {
+            const eff = effectiveSuit(card, st.trumpSuit, st.trumpRank);
+            const prevEff = idx > 0 ? effectiveSuit(sortedHand[idx - 1], st.trumpSuit, st.trumpRank) : eff;
+            const isNewGroup = idx > 0 && eff !== prevEff;
+            const overlap = sortedHand.length > 26 ? -28 : sortedHand.length > 18 ? -20 : -12;
+            const selected = ui.selectedCardIds.includes(card.id);
+            return `
+              <div style="margin-left:${idx === 0 ? 0 : isNewGroup ? 10 : overlap}px;z-index:${selected ? 50 + idx : idx}">
+                ${renderCardHtml(card, eff === "T", { selected, interactive: canInteractHand })}
+              </div>
+            `;
+          }).join("")}
+        </div>
+      </div>
+    </div>
+  `;
+
+  // Wire up events
+  document.getElementById("btn-toggle-rules")?.addEventListener("click", () => {
+    ui.showRules = !ui.showRules;
+    render();
+  });
+  document.getElementById("btn-toggle-history")?.addEventListener("click", () => {
+    ui.showHistory = !ui.showHistory;
+    render();
+  });
+  document.getElementById("btn-leave")?.addEventListener("click", () => leaveRoom(true));
+  document.getElementById("btn-back-home")?.addEventListener("click", () => leaveRoom(true));
+  document.getElementById("btn-new-match")?.addEventListener("click", () => sendIntent({ type: "newMatch" }));
+  document.getElementById("btn-confirm-trump")?.addEventListener("click", () => sendIntent({ type: "confirmTrump" }));
+  document.getElementById("btn-next-trick")?.addEventListener("click", () => sendIntent({ type: "nextTrick" }));
+  document.getElementById("btn-next-hand")?.addEventListener("click", () => {
+    sendIntent({ type: st.phase === "handEnd" ? "nextHand" : "newMatch" });
+  });
+
+  document.querySelectorAll("[data-decl-idx]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const opt = myDeclOptions[Number(btn.getAttribute("data-decl-idx"))];
+      if (opt) sendIntent({ type: "declare", suit: opt.suit, strength: opt.strength });
+    });
+  });
+
+  document.getElementById("btn-confirm-bury")?.addEventListener("click", () => {
+    sendIntent({ type: "bury", cardIds: [...ui.selectedCardIds] });
+  });
+  document.getElementById("btn-auto-bury")?.addEventListener("click", () => {
+    if (!st.trumpSuit) return;
+    const pick = chooseAiBury(st.myHand || [], st.config.kittySize, st.trumpSuit, st.trumpRank);
+    ui.selectedCardIds = pick.map((c) => c.id);
+    ui.localError = "";
+    render();
+  });
+
+  document.getElementById("btn-hint")?.addEventListener("click", () => {
+    if (!st.trumpSuit) return;
+    const pick = chooseAiPlay(
+      st.mySeat,
+      st.myHand || [],
+      st.trickPlays,
+      st.trumpSuit,
+      st.trumpRank,
+      st.playerCount
+    );
+    ui.selectedCardIds = pick.map((c) => c.id);
+    ui.localError = "";
+    render();
+  });
+
+  document.getElementById("btn-clear")?.addEventListener("click", () => {
+    ui.selectedCardIds = [];
+    ui.localError = "";
+    render();
+  });
+
+  document.getElementById("btn-play")?.addEventListener("click", () => {
+    sendIntent({ type: "play", cardIds: [...ui.selectedCardIds] });
+  });
+
+  if (canInteractHand) {
+    document.querySelectorAll("[data-card-id]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const id = Number(el.getAttribute("data-card-id"));
+        ui.localError = "";
+        if (ui.selectedCardIds.includes(id)) {
+          ui.selectedCardIds = ui.selectedCardIds.filter((x) => x !== id);
+        } else {
+          ui.selectedCardIds = [...ui.selectedCardIds, id];
+        }
+        render();
+      });
+    });
+  }
+}
+
+function render() {
+  if (ui.screen === "home" || !ui.viewState) {
+    renderHome();
+  } else if (ui.viewState.phase === "lobby") {
+    renderRoomLobby(ui.viewState);
+  } else {
+    renderGame(ui.viewState);
+  }
+}
+
+// ==================== BOOT ====================
+(async function boot() {
+  transportMode = await detectTransportMode();
+  render();
+})();

@@ -1,0 +1,85 @@
+# Tractor Online (拖拉机 · Sheng Ji / 升级)
+
+Play **Tractor (Sheng Ji)** online or completely offline on a local network with **4, 6, 8, 10, or 12 players** (2 to 6 decks) and AI bots to fill any empty or disconnected seats.
+
+- **Live Online Version (GitHub Pages, P2P):** https://hsea300.github.io/tractor-online/
+- **Zero-dependency Offline LAN & Cloud Server:** `node lan-host.js`
+- **Deploy Your Own Public WebSocket Server on Render (Free Tier):**
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/hsea300/tractor-online)
+
+> **Render Free Tier Note:** Free Render web services automatically spin down after ~15 minutes of inactivity and may take 30–60 seconds to wake up on the first page load.
+
+---
+
+## Three Ways to Play
+
+### 1. Online (No Server Setup — GitHub Pages P2P)
+1. Open https://hsea300.github.io/tractor-online/ in any desktop or mobile browser.
+2. Enter your name, pick a player count (**4, 6, 8, 10, or 12**), and click **Create Room**.
+3. Click **Copy Invite Link** (or share the 6-character room code) with friends.
+4. Click **Start Game (Fill Empty with AI)** whenever you're ready.
+
+*Architecture:* Uses vendored PeerJS (WebRTC) with the public PeerJS signaling broker. The host's browser is authoritative (runs the game engine, validates all moves, runs AI, and sends each player only their own hand plus public state).
+
+*Network limitation:* Some strict corporate/school firewalls or symmetric NATs may block peer-to-peer WebRTC connections. If P2P is blocked on your network, use **Offline LAN Mode** or **Deploy to Render** below (both use standard WebSockets over HTTP/HTTPS).
+
+---
+
+### 2. Offline LAN Mode (No Internet Required)
+Works completely offline with **zero npm dependencies** and **no CDN** (all assets are vendored locally).
+
+#### Windows Instructions
+1. Install **Node.js (LTS)** from https://nodejs.org/ (version 18 or newer).
+2. Download or clone this repository and open **Command Prompt** or **PowerShell** inside the `tractor-online` folder.
+3. Run:
+   ```powershell
+   node lan-host.js
+   ```
+4. When the **Windows Defender Firewall** prompt appears, allow Node.js on **Private networks** so other devices on your Wi-Fi/LAN can connect.
+5. The terminal prints your local network URL (for example, `http://192.168.1.42:8080`). Share that URL with everyone on the same Wi-Fi/LAN—anyone can open it in their phone or desktop browser, create a room, and join!
+
+#### macOS / Linux Instructions
+```bash
+node lan-host.js
+# Optional custom port:
+PORT=3000 node lan-host.js
+```
+
+When opened from `lan-host.js`, the browser automatically detects **LAN / WebSocket Server** mode and routes room messages over WebSocket instead of PeerJS.
+
+---
+
+### 3. Public WebSocket Server on Render
+Click the **Deploy to Render** button above (powered by `render.yaml`). `lan-host.js` automatically binds `0.0.0.0`, respects `process.env.PORT`, exposes `/healthz`, and the browser client automatically uses `wss://` over HTTPS behind Render's TLS proxy.
+
+---
+
+## Rules & Multi-Deck Configuration
+
+Two teams alternate around the table (**Team A**: even seats, **Team B**: odd seats). Decks = `players / 2`:
+
+| Players | Decks | Total Cards | Hand Size | Kitty | Total Points | Take-Over Threshold | Level Step |
+|--------:|------:|------------:|----------:|------:|-------------:|--------------------:|-----------:|
+| 4 | 2 | 108 | 25 | 8 | 200 | 80 | 40 |
+| 6 | 3 | 162 | 26 | 6 | 300 | 120 | 60 |
+| 8 | 4 | 216 | 26 | 8 | 400 | 160 | 80 |
+| 10 | 5 | 270 | 26 | 10 | 500 | 200 | 100 |
+| 12 | 6 | 324 | 26 | 12 | 600 | 240 | 120 |
+
+### Highlights & Rule Simplifications
+- **Trump Hierarchy:** Big Joker > Small Joker > Trump-suit trump-rank > Off-suit trump-rank (ties go to first played) > Trump suit A down to 3. Off-suit trump-rank cards belong to the Trump suit.
+- **Declaring Trump:** Show a trump-rank card (single) or overcall with a pair of trump-rank cards, Small Joker pair (No-Trump), or Big Joker pair (No-Trump). If no one declares, the top non-joker card of the kitty is flipped.
+- **Pairs & Tractors:** A pair is always **2 identical cards**. A tractor is 2+ consecutive pairs in the same effective suit, bridging gaps left by the trump rank (e.g. 4-4-6-6 when 5 is trump). Followers must follow suit and match pairs/tractors if held; void players may ruff with trumps of the exact same format.
+- **Disconnects & Rejoining:** If a player drops mid-game, AI automatically takes over their seat so the game never stalls. They can rejoin the same room using their exact previous name to reclaim their seat.
+- **Simplifications:**
+  - Multi-unit **Throws (甩牌)** are omitted to keep multi-player turns clear and unambiguous.
+  - Attackers' last-trick **kitty bonus** multiplies buried kitty points by `2 × winning card count` (Single ×2, Pair ×4, 2-Tractor ×8).
+
+---
+
+## Running Tests
+```bash
+npm test
+```
+Runs both the multi-deck engine unit + simulation suite (4–12 players) and the LAN/Render WebSocket end-to-end test.

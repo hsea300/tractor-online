@@ -1,0 +1,13 @@
+{
+  "name": "tractor-online",
+  "version": "1.0.0",
+  "description": "Online & Offline LAN multiplayer Tractor (拖拉机 / Sheng Ji) card game for 4–12 players",
+  "type": "module",
+  "scripts": {
+    "start": "node lan-host.js",
+    "test": "node tests/engine.test.mjs && node tests/lan-e2e.test.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
