@@ -1,0 +1,11 @@
+*
+!package.json
+!lan-host.js
+!index.html
+!styles.css
+!app.js
+!engine.js
+!seats.js
+!transport.js
+!vendor/
+!vendor/**

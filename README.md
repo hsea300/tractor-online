@@ -3,6 +3,7 @@
 Play **Tractor (Sheng Ji)** online or completely offline on a local network with **4, 6, 8, 10, or 12 players** (2 to 6 decks) and AI bots to fill any empty or disconnected seats.
 
 - **Live Online Version (GitHub Pages, P2P):** https://hsea300.github.io/tractor-online/
+- **Live WebSocket Server (Render):** https://tractor-online-sayy.onrender.com
 - **Zero-dependency Offline LAN & Cloud Server:** `node lan-host.js`
 - **Deploy Your Own Public WebSocket Server on Render (Free Tier):**
 
@@ -12,9 +13,18 @@ Play **Tractor (Sheng Ji)** online or completely offline on a local network with
 
 ---
 
-## Three Ways to Play
+## Deployment
 
-### 1. Online (No Server Setup — GitHub Pages P2P)
+### GitHub Pages (static P2P hosting)
+The current site is https://hsea300.github.io/tractor-online/, deployed automatically when the main branch changes. To deploy your own copy:
+
+1. Fork this repository and keep the fork public (or use a GitHub plan that supports Pages for private repositories).
+2. Open **Settings → Pages** and select **Deploy from a branch**.
+3. Select the **main** branch and **/(root)** folder, then click **Save**.
+
+No build step is required; GitHub Pages serves the static files and the vendored PeerJS library directly.
+
+#### How to play
 1. Open https://hsea300.github.io/tractor-online/ in any desktop or mobile browser.
 2. Enter your name, pick a player count (**4, 6, 8, 10, or 12**), and click **Create Room**.
 3. Click **Copy Invite Link** (or share the 6-character room code) with friends.
@@ -26,7 +36,7 @@ Play **Tractor (Sheng Ji)** online or completely offline on a local network with
 
 ---
 
-### 2. Offline LAN Mode (No Internet Required)
+### Offline LAN Mode (No Internet Required)
 Works completely offline with **zero npm dependencies** and **no CDN** (all assets are vendored locally).
 
 #### Windows Instructions
@@ -50,8 +60,29 @@ When opened from `lan-host.js`, the browser automatically detects **LAN / WebSoc
 
 ---
 
-### 3. Public WebSocket Server on Render
-Click the **Deploy to Render** button above (powered by `render.yaml`). `lan-host.js` automatically binds `0.0.0.0`, respects `process.env.PORT`, exposes `/healthz`, and the browser client automatically uses `wss://` over HTTPS behind Render's TLS proxy.
+### Render
+The current Render service is https://tractor-online-sayy.onrender.com and automatically redeploys when the main branch changes.
+Click the **Deploy to Render** button above (powered by `render.yaml`). You can also create a Blueprint in Render and select this repository. `lan-host.js` automatically binds `0.0.0.0`, respects `process.env.PORT`, exposes `/healthz`, and the browser client automatically uses `wss://` over HTTPS behind Render's TLS proxy.
+
+### Docker
+Build and run the container locally:
+
+```bash
+docker build -t tractor-online .
+docker run --rm -p 8080:8080 tractor-online
+```
+
+Open http://localhost:8080, or use the host machine's LAN IP address from another device. To use a different host port, change the first port number (for example, `-p 3000:8080`). The container serves the same WebSocket-based game as the LAN and Render deployments.
+
+### Development and checks
+The server requires Node.js 18 or newer. The test suite uses the built-in WebSocket client and runs on Node.js 22 or newer.
+
+```bash
+npm start
+npm test
+```
+
+No `npm install` is needed because the project has no dependencies. GitHub Actions runs the tests on every push. Downloadable release archives are available from [Releases](https://github.com/hsea300/tractor-online/releases).
 
 ---
 

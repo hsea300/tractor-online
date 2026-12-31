@@ -12,6 +12,8 @@ import { fileURLToPath } from "node:url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+const VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8")).version;
+
 const PORT = Number(process.env.PORT || 8080);
 const HOST = "0.0.0.0";
 
@@ -244,12 +246,12 @@ function handleWsConnection(ws) {
 
 // ==================== HTTP SERVER ====================
 const server = http.createServer((req, res) => {
-  const urlObj = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  const urlObj = new URL(req.url || "/", "http://localhost");
   const pathname = urlObj.pathname;
 
   if (pathname === "/healthz" || pathname === "/health") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-    res.end(JSON.stringify({ status: "ok", rooms: rooms.size }));
+    res.end(JSON.stringify({ status: "ok", version: VERSION, rooms: rooms.size }));
     return;
   }
 
@@ -268,14 +270,14 @@ const server = http.createServer((req, res) => {
     res.end("Bad Request");
     return;
   }
-  const safePath = path.normalize(relPath).replace(/^(\.\.[\/\\])+/, "");
-  const filePath = path.join(__dirname, safePath);
-
-  if (!filePath.startsWith(__dirname)) {
-    res.writeHead(403);
-    res.end("Forbidden");
+  const publicFiles = ["index.html", "styles.css", "app.js", "engine.js", "seats.js", "transport.js", "vendor/peerjs.min.js"];
+  const requested = relPath.startsWith("/") ? relPath.slice(1) : "";
+  if (!publicFiles.includes(requested)) {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Not Found");
     return;
   }
+  const filePath = path.join(__dirname, requested);
 
   fs.stat(filePath, (err, stats) => {
     if (err || !stats.isFile()) {
@@ -330,3 +332,11 @@ server.listen(PORT, HOST, () => {
     console.log(`  -> ${u}`);
   }
 });
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, () => {
+    server.close(() => process.exit(0));
+    server.closeAllConnections();
+    setTimeout(() => process.exit(0), 1000).unref();
+  });
+}
