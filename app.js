@@ -22,6 +22,15 @@ import {
   chooseAiBury,
   chooseAiPlay,
 } from "./engine.js";
+import {
+  AI_LEVELS,
+  AI_LEVEL_LABELS,
+  normalizeAiLevel,
+  effectiveAiLevel,
+  choosePlayByLevel,
+  chooseBuryByLevel,
+  chooseDeclarationByLevel,
+} from "./ai.js";
 import { SEAT_INTENTS, applySeatIntent, hostSeatIndex, canArrangeSeats, bumpSeatVersion } from "./seats.js";
 import {
   detectTransportMode,
@@ -136,6 +145,7 @@ function initHostRoom(roomCode, hostName, playerCount) {
     seats,
     handNumber: 1,
     levels: [2, 2],
+    aiDifficulty: "normal",
     declarerTeam: 0,
     dealer: 0,
     isFirstHand: true,
@@ -194,6 +204,7 @@ function buildViewStateForSeat(hs, seatIdx) {
     mySeat: seatIdx,
     isHost: !!hs.seats[seatIdx]?.isHost,
     seatsLocked: !!hs.seatsLocked,
+    aiDifficulty: hs.aiDifficulty || "normal",
     seatVersion: hs.seatVersion || 0,
     stateVersion: hs.stateVersion || 0,
     actionRemainingMs: actionDeadline ? Math.max(0, actionDeadline - Date.now()) : 0,
@@ -205,6 +216,8 @@ function buildViewStateForSeat(hs, seatIdx) {
       isHuman: s.isHuman,
       connected: s.connected,
       isHost: s.isHost,
+      aiLevel: s.aiLevel || null,
+      aiEffectiveLevel: s.isHuman ? (hs.aiDifficulty || "normal") : (s.aiLevel || hs.aiDifficulty || "normal"),
       cardCount: (hs.hands[s.seat] || []).length,
     })),
     handNumber: hs.handNumber,
@@ -262,7 +275,7 @@ function startHandOnHost(nextHandNum, nextLevels, nextDeclarerTeam, nextDealer, 
   const log = [];
   for (const s of hostState.seats) {
     if (!s.isHuman || !s.connected) {
-      const choice = chooseAiDeclaration(hands[s.seat], s.seat, rank, decl);
+      const choice = chooseDeclarationByLevel(effectiveAiLevel(s, hostState.aiDifficulty), hands[s.seat], s.seat, rank, decl, { hands });
       if (choice) {
         decl = choice;
         log.push(`${s.name} declared ${choice.label}`);
@@ -333,7 +346,7 @@ function hostConfirmTrump() {
     hostState.phase = "bury";
     hostState.statusMessage = `${note} ${dealerSeat.name} is selecting ${cfg.kittySize} cards to bury.`;
   } else {
-    const buried = chooseAiBury(hostState.hands[resolvedDealer], cfg.kittySize, resolvedSuit, rank);
+    const buried = chooseBuryByLevel(effectiveAiLevel(dealerSeat, hostState.aiDifficulty), hostState.hands[resolvedDealer], cfg.kittySize, resolvedSuit, rank);
     const bIds = new Set(buried.map((c) => c.id));
     hostState.hands[resolvedDealer] = hostState.hands[resolvedDealer].filter((c) => !bIds.has(c.id));
     hostState.kitty = buried;
@@ -470,7 +483,7 @@ function aiBuryDealer() {
   const cfg = getGameConfig(hostState.playerCount);
   const rank = hostState.levels[hostState.declarerTeam];
   const dealerSeat = hostState.seats[hostState.dealer];
-  const buried = chooseAiBury(hostState.hands[hostState.dealer], cfg.kittySize, hostState.trumpSuit, rank);
+  const buried = chooseBuryByLevel(effectiveAiLevel(dealerSeat, hostState.aiDifficulty), hostState.hands[hostState.dealer], cfg.kittySize, hostState.trumpSuit, rank);
   const bIds = new Set(buried.map((c) => c.id));
   hostState.hands[hostState.dealer] = hostState.hands[hostState.dealer].filter((c) => !bIds.has(c.id));
   hostState.kitty = buried;
@@ -480,26 +493,108 @@ function aiBuryDealer() {
   broadcastHostState();
 }
 
-function aiPlayTurn() {
-  const rank = hostState.levels[hostState.declarerTeam];
-  let cards;
+let aiThinkPending = false;
+let aiWorker = null;
+let aiWorkerSeq = 0;
+
+function aiContextForHost() {
+  return {
+    hands: hostState.hands,
+    kitty: hostState.kitty,
+    declarerTeam: hostState.declarerTeam,
+    dealer: hostState.dealer,
+    attackerPoints: hostState.attackerPoints,
+    trickHistory: hostState.trickHistory,
+    levels: hostState.levels,
+    playerCount: hostState.playerCount,
+    timeBudgetMs: 280,
+  };
+}
+
+function fallbackAiCards(rank) {
+  const leadPat = hostState.trickPlays.length
+    ? analyzePlay(hostState.trickPlays[0].cards, hostState.trumpSuit, rank)
+    : null;
+  const need = !leadPat ? 1 : leadPat.type === "single" ? 1 : leadPat.pairCount * 2;
+  return hostState.hands[hostState.turn].slice(0, need);
+}
+
+function computeAiCardsSync(level, seat, rank) {
   try {
-    cards = chooseAiPlay(
-      hostState.turn,
-      hostState.hands[hostState.turn],
+    return choosePlayByLevel(
+      level,
+      seat,
+      hostState.hands[seat],
       hostState.trickPlays,
       hostState.trumpSuit,
       rank,
-      hostState.playerCount
+      hostState.playerCount,
+      aiContextForHost()
     );
   } catch (err) {
-    const leadPat = hostState.trickPlays.length
-      ? analyzePlay(hostState.trickPlays[0].cards, hostState.trumpSuit, rank)
-      : null;
-    const need = !leadPat ? 1 : leadPat.type === "single" ? 1 : leadPat.pairCount * 2;
-    cards = hostState.hands[hostState.turn].slice(0, need);
+    return fallbackAiCards(rank);
   }
-  hostExecutePlay(hostState.turn, cards);
+}
+
+function runImpossibleInWorker(payload) {
+  return new Promise((resolve, reject) => {
+    try {
+      if (!aiWorker) aiWorker = new Worker("./ai-worker.js", { type: "module" });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const id = ++aiWorkerSeq;
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("AI worker timed out"));
+    }, 1500);
+    const onMsg = (ev) => {
+      if (!ev.data || ev.data.id !== id) return;
+      cleanup();
+      if (ev.data.error) reject(new Error(ev.data.error));
+      else resolve(ev.data.cards);
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      aiWorker.removeEventListener("message", onMsg);
+    };
+    aiWorker.addEventListener("message", onMsg);
+    aiWorker.postMessage({ id, ...payload });
+  });
+}
+
+function aiPlayTurn() {
+  if (!hostState || hostState.phase !== "play") return;
+  if (aiThinkPending) return;
+  const rank = hostState.levels[hostState.declarerTeam];
+  const seat = hostState.turn;
+  const level = effectiveAiLevel(hostState.seats[seat], hostState.aiDifficulty);
+  if (level !== "impossible" || typeof Worker === "undefined") {
+    hostExecutePlay(seat, computeAiCardsSync(level, seat, rank));
+    return;
+  }
+  aiThinkPending = true;
+  const token = hostState.stateVersion;
+  const payload = {
+    seat,
+    hand: hostState.hands[seat],
+    trickPlays: hostState.trickPlays,
+    trumpSuit: hostState.trumpSuit,
+    trumpRank: rank,
+    playerCount: hostState.playerCount,
+    ctx: aiContextForHost(),
+  };
+  runImpossibleInWorker(payload).then((cards) => {
+    aiThinkPending = false;
+    if (!hostState || hostState.phase !== "play" || hostState.turn !== seat) return;
+    if (!cards || !cards.length) cards = computeAiCardsSync("normal", seat, rank);
+    hostExecutePlay(seat, cards);
+  }).catch(() => {
+    aiThinkPending = false;
+    if (!hostState || hostState.phase !== "play" || hostState.turn !== seat) return;
+    hostExecutePlay(seat, computeAiCardsSync("impossible", seat, rank));
+  });
 }
 
 function tickAutomation() {
@@ -583,6 +678,38 @@ function sendErrorToSeat(seatIdx, message) {
 
 function handleSeatIntent(seatIdx, intent) {
   if (!hostState || !intent || !hostState.seats[seatIdx]) return;
+  if (intent.type === "setAiDifficulty" || intent.type === "setSeatAiLevel") {
+    if (!hostState.seats[seatIdx]?.isHost) {
+      sendErrorToSeat(seatIdx, "Only the host can change AI difficulty.");
+      return;
+    }
+    if (!canArrangeSeats(hostState.phase)) {
+      sendErrorToSeat(seatIdx, "AI difficulty can be changed in the lobby or between hands.");
+      return;
+    }
+    if (intent.type === "setAiDifficulty") {
+      if (!AI_LEVELS.includes(intent.level)) {
+        sendErrorToSeat(seatIdx, "Unknown AI difficulty.");
+        return;
+      }
+      hostState.aiDifficulty = intent.level;
+      hostState.toast = "Default AI difficulty: " + AI_LEVEL_LABELS[intent.level] + ".";
+    } else {
+      const target = hostState.seats[intent.seat];
+      if (!target) {
+        sendErrorToSeat(seatIdx, "Invalid seat.");
+        return;
+      }
+      if (intent.level && !AI_LEVELS.includes(intent.level)) {
+        sendErrorToSeat(seatIdx, "Unknown AI difficulty.");
+        return;
+      }
+      target.aiLevel = intent.level || null;
+      hostState.toast = target.name + " AI level: " + (target.aiLevel ? AI_LEVEL_LABELS[target.aiLevel] : "room default") + ".";
+    }
+    broadcastHostState();
+    return;
+  }
   if (intent.type === "resync") {
     broadcastHostState();
     return;
@@ -620,7 +747,7 @@ function handleSeatIntent(seatIdx, intent) {
     // Let AI seats check for stronger overcall
     for (const s of hostState.seats) {
       if (!s.isHuman || !s.connected) {
-        const aiOver = chooseAiDeclaration(hostState.hands[s.seat], s.seat, rank, hostState.declaration);
+        const aiOver = chooseDeclarationByLevel(effectiveAiLevel(s, hostState.aiDifficulty), hostState.hands[s.seat], s.seat, rank, hostState.declaration, { hands: hostState.hands });
         if (aiOver && aiOver.strength > hostState.declaration.strength) {
           hostState.declaration = aiOver;
           hostState.trumpSuit = aiOver.suit;
@@ -963,6 +1090,35 @@ function renderCardHtml(card, isTrump, { compact = false, selected = false, inte
 
 
 // ==================== SEAT ARRANGEMENT UI ====================
+
+function aiLevelOptions(selected, includeDefault) {
+  const opts = [];
+  if (includeDefault) opts.push('<option value=""' + (!selected ? ' selected' : '') + '>Room default</option>');
+  for (const lv of AI_LEVELS) {
+    opts.push('<option value="' + lv + '"' + (selected === lv ? ' selected' : '') + '>' + AI_LEVEL_LABELS[lv] + '</option>');
+  }
+  return opts.join("");
+}
+
+function renderAiDifficultyControls(st) {
+  const def = normalizeAiLevel(st.aiDifficulty, "normal");
+  const rows = st.seats.filter((s) => !s.isHuman).map((s) => {
+    const current = s.aiLevel || "";
+    const control = st.isHost
+      ? '<select data-ai-seat="' + s.seat + '" aria-label="AI level for seat ' + (s.seat + 1) + '">' + aiLevelOptions(current, true) + '</select>'
+      : '<span class="mini-pill pill-ai">' + AI_LEVEL_LABELS[s.aiEffectiveLevel || def] + '</span>';
+    return '<label class="ai-level-row"><span>Seat ' + (s.seat + 1) + ' · ' + escapeHtml(s.name) + '</span>' + control + '</label>';
+  }).join("");
+  const defaultControl = st.isHost
+    ? '<select id="ai-default-level" aria-label="Default AI difficulty">' + aiLevelOptions(def, false) + '</select>'
+    : '<strong>' + AI_LEVEL_LABELS[def] + '</strong>';
+  return '<div class="ai-difficulty" id="ai-difficulty">' +
+    '<div class="ai-level-row"><span><strong>Default AI difficulty</strong></span>' + defaultControl + '</div>' +
+    (rows || '<div class="muted">No AI seats right now. A disconnected human is played by the default level.</div>') +
+    '<div class="muted">Impossible (sees all cards) looks at every hand and the kitty.</div>' +
+    '</div>';
+}
+
 function renderSeatEditor(st, lobby = false) {
   const version = st.seatVersion || 0;
   const selected = ui.selectedSeat != null && ui.selectedSeatVersion === version ? ui.selectedSeat : null;
@@ -1011,6 +1167,7 @@ function renderSeatEditor(st, lobby = false) {
       '<span class="team-tag team-b">Team B · Even seats (2, 4, 6…)' + (between ? ' · Next level ' + levelText(levels[1]) : '') + '</span>' +
     '</div>' +
     '<div class="seat-arrangement">' + cards + '</div>' +
+    renderAiDifficultyControls(st) +
     (between ? '<div class="muted" style="margin-top:10px">Levels and the next dealer stay with their seats. Players who move to the other team take on that team’s level.</div>' : '') +
     (lobby && ui.localError ? '<div class="error-text" style="margin-top:8px">' + escapeHtml(ui.localError) + '</div>' : '') +
     '</div>';
@@ -1021,6 +1178,14 @@ let draggedSeat = null;
 function bindSeatEditor(st) {
   if (!document.getElementById("seat-editor")) return;
   const version = st.seatVersion || 0;
+  document.getElementById("ai-default-level")?.addEventListener("change", (e) => {
+    sendIntent({ type: "setAiDifficulty", level: e.target.value });
+  });
+  document.querySelectorAll("[data-ai-seat]").forEach((el) => {
+    el.addEventListener("change", () => {
+      sendIntent({ type: "setSeatAiLevel", seat: Number(el.getAttribute("data-ai-seat")), level: el.value || null });
+    });
+  });
   document.getElementById("btn-shuffle-seats")?.addEventListener("click", () => {
     ui.selectedSeat = null;
     sendIntent({ type: "shuffleSeats", seatVersion: version });
@@ -1119,6 +1284,11 @@ function renderRulesPanel() {
           level per 20% of deck points above threshold.
         </div>
         <div>
+          <strong>AI difficulty:</strong> The host picks a default in the lobby or between hands, and can override each AI seat.
+          Easy plays legal but weak cards, buries poorly, and rarely declares trump.
+          Normal is the standard AI. Hard counts played cards, infers voids, leads more carefully, and manages points.
+          Impossible (sees all cards) searches with knowledge of every hand and the kitty.
+          If a human disconnects, the AI that takes over uses the room default.<br/>
           <strong>Seats & Teams:</strong> Team A always occupies odd-numbered seats (1, 3, 5…) and
           Team B even-numbered seats (2, 4, 6…). The host can rearrange or shuffle seats in the lobby
           or between hands. Guests may move to an open or AI seat unless the host locks seats.
@@ -1315,8 +1485,8 @@ function renderGame(st) {
             <span>Seat ${s.seat + 1} · Team ${tLabel} · ${s.cardCount} cards</span>
             ${st.dealer === s.seat ? '<span class="mini-pill pill-dealer">Dealer</span>' : ""}
             ${st.dealer !== s.seat && seatTeam(s.seat) === st.declarerTeam ? '<span class="mini-pill pill-declarer">Decl</span>' : ""}
-            ${!s.isHuman ? '<span class="mini-pill pill-ai">AI</span>' : ""}
-            ${s.isHuman && !s.connected ? '<span class="mini-pill pill-offline">AI (Off)</span>' : ""}
+            ${!s.isHuman ? '<span class="mini-pill pill-ai">AI · ' + AI_LEVEL_LABELS[s.aiEffectiveLevel || st.aiDifficulty || "normal"] + '</span>' : ""}
+            ${s.isHuman && !s.connected ? '<span class="mini-pill pill-offline">AI (Off) · ' + AI_LEVEL_LABELS[st.aiDifficulty || "normal"] + '</span>' : ""}
           </div>
         </div>
         ${st.phase === "play" || st.phase === "trickEnd" ? `

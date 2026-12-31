@@ -10,3 +10,5 @@
 !vendor/
 !vendor/**
 !ice-config.js
+!ai.js
+!ai-worker.js

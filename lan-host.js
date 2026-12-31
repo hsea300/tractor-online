@@ -320,7 +320,7 @@ const server = http.createServer((req, res) => {
     res.end("Bad Request");
     return;
   }
-  const publicFiles = ["index.html", "styles.css", "app.js", "engine.js", "seats.js", "transport.js", "ice-config.js", "vendor/peerjs.min.js"];
+  const publicFiles = ["index.html", "styles.css", "app.js", "engine.js", "seats.js", "transport.js", "ice-config.js", "ai.js", "ai-worker.js", "vendor/peerjs.min.js"];
   const requested = relPath.startsWith("/") ? relPath.slice(1) : "";
   if (!publicFiles.includes(requested)) {
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });

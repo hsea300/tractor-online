@@ -3,6 +3,7 @@ import fs from "node:fs";
 import vm from "node:vm";
 import * as engine from "../engine.js";
 import * as seats from "../seats.js";
+import * as ai from "../ai.js";
 
 let checks = 0;
 function eq(a, b, msg) { assert.deepEqual(a, b, msg); checks++; }
@@ -15,7 +16,7 @@ assert.ok(start >= 0 && end > start);
 
 const received = {};
 const ctx = vm.createContext({
-  ...engine, ...seats, console, setTimeout, clearTimeout,
+  ...engine, ...seats, ...ai, console, setTimeout, clearTimeout,
   ui: { selectedCardIds: [], localError: "", viewState: null },
   role: "host",
   render() {},

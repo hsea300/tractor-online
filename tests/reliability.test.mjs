@@ -72,7 +72,7 @@ try {
   });
 
   const health = await (await fetch(`${BASE_URL}/healthz`)).json();
-  assert.equal(health.version, "1.0.1", "/healthz reports 1.0.1");
+  assert.equal(health.version, "1.1.0", "/healthz reports 1.1.0");
 
   const iceRes = await fetch(`${BASE_URL}/ice-config.js`);
   assert.equal(iceRes.status, 200, "ice-config.js is served");
