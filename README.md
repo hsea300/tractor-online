@@ -57,7 +57,7 @@ Click the **Deploy to Render** button above (powered by `render.yaml`). `lan-hos
 
 ## Rules & Multi-Deck Configuration
 
-Two teams alternate around the table (**Team A**: even seats, **Team B**: odd seats). Decks = `players / 2`:
+Two teams alternate around the table (**Team A**: odd-numbered seats 1, 3, 5…; **Team B**: even-numbered seats 2, 4, 6…). Decks = `players / 2`:
 
 | Players | Decks | Total Cards | Hand Size | Kitty | Total Points | Take-Over Threshold | Level Step |
 |--------:|------:|------------:|----------:|------:|-------------:|--------------------:|-----------:|
@@ -71,6 +71,7 @@ Two teams alternate around the table (**Team A**: even seats, **Team B**: odd se
 - **Trump Hierarchy:** Big Joker > Small Joker > Trump-suit trump-rank > Off-suit trump-rank (ties go to first played) > Trump suit A down to 3. Off-suit trump-rank cards belong to the Trump suit.
 - **Declaring Trump:** Show a trump-rank card (single) or overcall with a pair of trump-rank cards, Small Joker pair (No-Trump), or Big Joker pair (No-Trump). If no one declares, the top non-joker card of the kitty is flipped.
 - **Pairs & Tractors:** A pair is always **2 identical cards**. A tractor is 2+ consecutive pairs in the same effective suit, bridging gaps left by the trump rank (e.g. 4-4-6-6 when 5 is trump). Followers must follow suit and match pairs/tractors if held; void players may ruff with trumps of the exact same format.
+- **Choosing teams & moving seats:** In the lobby or between hands, the host can drag a player to another seat, or click/tap a player and then another seat to swap them. **Shuffle seats** randomizes the seating. Guests can click an open or AI seat to move there unless the host enables **Lock seats**. Team A is always the displayed odd-numbered seats (1, 3, 5…) and Team B the even-numbered seats (2, 4, 6…). Levels and the next dealer stay with their seats: a player who moves to the other team takes on that team's level.
 - **Disconnects & Rejoining:** If a player drops mid-game, AI automatically takes over their seat so the game never stalls. They can rejoin the same room using their exact previous name to reclaim their seat.
 - **Simplifications:**
   - Multi-unit **Throws (甩牌)** are omitted to keep multi-player turns clear and unambiguous.

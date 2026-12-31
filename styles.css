@@ -651,3 +651,57 @@ select {
     padding: 5px 8px;
   }
 }
+
+/* Seat arrangement */
+.seat-editor-head, .seat-editor-actions, .seat-team-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.seat-editor-head { justify-content: space-between; margin-bottom: 10px; }
+.seat-team-legend { margin-bottom: 10px; }
+.seat-team-legend .team-tag { font-size: 12px; padding: 4px 8px; }
+.seat-arrangement {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.seat-choice {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  text-align: left;
+  padding: 10px;
+  background: var(--bg-base);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  border-left: 4px solid var(--accent);
+  min-width: 0;
+}
+.seat-choice-b { border-left-color: var(--warning); }
+.seat-choice.seat-available { background: var(--bg-subtle); }
+.seat-choice[aria-disabled="true"] { cursor: default; }
+.seat-choice[draggable="true"] { cursor: grab; }
+.seat-choice.seat-selected {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  background: var(--bg-elevated);
+}
+.seat-choice.seat-drag-over {
+  outline: 2px dashed var(--warning);
+  outline-offset: 1px;
+}
+.seat-choice-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.seat-choice-name { overflow-wrap: anywhere; font-size: 14px; }
+@media (max-width: 640px) {
+  .seat-choice { padding: 8px; }
+}

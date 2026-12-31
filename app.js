@@ -22,6 +22,7 @@ import {
   chooseAiBury,
   chooseAiPlay,
 } from "./engine.js";
+import { SEAT_INTENTS, applySeatIntent, hostSeatIndex, canArrangeSeats, bumpSeatVersion } from "./seats.js";
 import {
   detectTransportMode,
   createHostTransport,
@@ -140,6 +141,8 @@ function initHostRoom(roomCode, hostName, playerCount) {
     handSummary: null,
     statusMessage: "Waiting for players to join...",
     toast: "",
+    seatsLocked: false,
+    seatVersion: 0,
   };
 }
 
@@ -152,7 +155,9 @@ function buildViewStateForSeat(hs, seatIdx) {
     config: cfg,
     phase: hs.phase,
     mySeat: seatIdx,
-    isHost: seatIdx === 0,
+    isHost: !!hs.seats[seatIdx]?.isHost,
+    seatsLocked: !!hs.seatsLocked,
+    seatVersion: hs.seatVersion || 0,
     myHand: hs.hands[seatIdx] || [],
     seats: hs.seats.map((s) => ({
       seat: s.seat,
@@ -184,7 +189,7 @@ function buildViewStateForSeat(hs, seatIdx) {
 function broadcastHostState() {
   if (!hostState) return;
   // Update host UI directly
-  ui.viewState = buildViewStateForSeat(hostState, 0);
+  ui.viewState = buildViewStateForSeat(hostState, hostSeatIndex(hostState));
   // Send tailored state (only their own hand!) to each connected human guest
   for (const s of hostState.seats) {
     if (s.isHuman && !s.isHost && s.connected && s.clientId) {
@@ -268,8 +273,8 @@ function hostConfirmTrump() {
     const flip = hostState.kitty.find((c) => c.suit !== "J");
     resolvedSuit = flip ? flip.suit : "NT";
     if (hostState.isFirstHand) {
-      resolvedDealer = 0;
-      resolvedDeclarerTeam = 0;
+      resolvedDealer = hostSeatIndex(hostState);
+      resolvedDeclarerTeam = seatTeam(resolvedDealer);
     }
     note = `No one declared — flipped ${flip ? formatCardShort(flip) : "Joker"} from kitty! Trump is ${formatTrumpLabel(resolvedSuit, rank)}.`;
   }
@@ -422,7 +427,7 @@ function scheduleHostAutomation() {
 }
 
 function sendErrorToSeat(seatIdx, message) {
-  if (seatIdx === 0) {
+  if (hostState.seats[seatIdx]?.isHost) {
     ui.localError = message;
     render();
   } else {
@@ -434,7 +439,17 @@ function sendErrorToSeat(seatIdx, message) {
 }
 
 function handleSeatIntent(seatIdx, intent) {
-  if (!hostState) return;
+  if (!hostState || !intent || !hostState.seats[seatIdx]) return;
+  if (SEAT_INTENTS.has(intent.type)) {
+    const result = applySeatIntent(hostState, seatIdx, intent);
+    if (!result.ok) {
+      sendErrorToSeat(seatIdx, result.error);
+      return;
+    }
+    ui.selectedSeat = null;
+    broadcastHostState();
+    return;
+  }
   const rank = hostState.levels[hostState.declarerTeam];
   const cfg = getGameConfig(hostState.playerCount);
 
@@ -471,7 +486,7 @@ function handleSeatIntent(seatIdx, intent) {
     return;
   }
 
-  if (intent.type === "confirmTrump" && seatIdx === 0 && hostState.phase === "declare") {
+  if (intent.type === "confirmTrump" && hostState.seats[seatIdx]?.isHost && hostState.phase === "declare") {
     hostConfirmTrump();
     return;
   }
@@ -488,7 +503,7 @@ function handleSeatIntent(seatIdx, intent) {
     hostState.turn = seatIdx;
     hostState.phase = "play";
     hostState.statusMessage = `${hostState.seats[seatIdx].name} buried ${cfg.kittySize} cards and leads Trick 1.`;
-    if (seatIdx === 0) ui.selectedCardIds = [];
+    if (hostState.seats[seatIdx]?.isHost) ui.selectedCardIds = [];
     broadcastHostState();
     return;
   }
@@ -505,7 +520,7 @@ function handleSeatIntent(seatIdx, intent) {
       sendErrorToSeat(seatIdx, val.reason || "Illegal play.");
       return;
     }
-    if (seatIdx === 0) {
+    if (hostState.seats[seatIdx]?.isHost) {
       ui.selectedCardIds = [];
       ui.localError = "";
     }
@@ -518,19 +533,19 @@ function handleSeatIntent(seatIdx, intent) {
     return;
   }
 
-  if (intent.type === "startGame" && seatIdx === 0 && hostState.phase === "lobby") {
-    startHandOnHost(1, [2, 2], 0, 0, true);
+  if (intent.type === "startGame" && hostState.seats[seatIdx]?.isHost && hostState.phase === "lobby") {
+    startHandOnHost(1, [2, 2], seatTeam(hostSeatIndex(hostState)), hostSeatIndex(hostState), true);
     return;
   }
 
-  if (intent.type === "nextHand" && seatIdx === 0 && hostState.phase === "handEnd" && hostState.handSummary) {
+  if (intent.type === "nextHand" && hostState.seats[seatIdx]?.isHost && hostState.phase === "handEnd" && hostState.handSummary) {
     const s = hostState.handSummary;
     startHandOnHost(hostState.handNumber + 1, s.newLevels, s.newDeclarerTeam, s.newDealer, false);
     return;
   }
 
-  if (intent.type === "newMatch" && seatIdx === 0) {
-    startHandOnHost(1, [2, 2], 0, 0, true);
+  if (intent.type === "newMatch" && hostState.seats[seatIdx]?.isHost) {
+    startHandOnHost(1, [2, 2], seatTeam(hostSeatIndex(hostState)), hostSeatIndex(hostState), true);
   }
 }
 
@@ -546,6 +561,7 @@ function handleGuestJoinOnHost(clientId, nameRaw) {
   if (existing) {
     existing.connected = true;
     existing.clientId = clientId;
+    bumpSeatVersion(hostState);
     hostState.toast = `${existing.name} rejoined seat ${existing.seat + 1}!`;
     broadcastHostState();
     return;
@@ -565,6 +581,7 @@ function handleGuestJoinOnHost(clientId, nameRaw) {
   openSeat.connected = true;
   openSeat.name = cleanName;
   openSeat.clientId = clientId;
+  bumpSeatVersion(hostState);
   hostState.toast = `${cleanName} joined seat ${openSeat.seat + 1}!`;
   broadcastHostState();
 }
@@ -575,6 +592,7 @@ function handleGuestDisconnectOnHost(clientId) {
   if (!seat) return;
   seat.connected = false;
   seat.clientId = null;
+  bumpSeatVersion(hostState);
   if (hostState.phase === "lobby") {
     // In lobby, free the seat back to AI
     seat.isHuman = false;
@@ -590,7 +608,7 @@ function handleGuestDisconnectOnHost(clientId) {
 function sendIntent(intent) {
   ui.localError = "";
   if (role === "host") {
-    handleSeatIntent(0, intent);
+    handleSeatIntent(hostSeatIndex(hostState), intent);
   } else if (role === "guest") {
     transport?.sendToHost({ type: "intent", intent });
   }
@@ -719,6 +737,7 @@ function leaveRoom(clearErrors = true) {
   ui.screen = "home";
   ui.viewState = null;
   ui.selectedCardIds = [];
+  ui.selectedSeat = null;
   ui.hostDisconnected = false;
   if (clearErrors) {
     ui.homeError = "";
@@ -764,6 +783,131 @@ function renderCardHtml(card, isTrump, { compact = false, selected = false, inte
   `;
 }
 
+
+// ==================== SEAT ARRANGEMENT UI ====================
+function renderSeatEditor(st, lobby = false) {
+  const version = st.seatVersion || 0;
+  const selected = ui.selectedSeat != null && ui.selectedSeatVersion === version ? ui.selectedSeat : null;
+  const between = st.phase !== "lobby";
+  const levels = between && st.handSummary ? st.handSummary.newLevels : st.levels;
+  const levelText = (n) => n > 14 ? "Win" : rankLabel(n);
+  let instructions;
+  if (st.isHost) {
+    instructions = selected !== null
+      ? "Selected " + escapeHtml(st.seats[selected].name) + " (seat " + (selected + 1) + "). Tap another seat to swap, or tap it again to cancel."
+      : "Drag a player onto another seat, or tap a player and then another seat to swap them.";
+  } else {
+    instructions = st.seatsLocked
+      ? "The host has locked the seats. Only the host can move players."
+      : "Tap an available AI seat to move there.";
+  }
+
+  const cards = st.seats.map((s) => {
+    const guestCanMove = !st.isHost && !st.seatsLocked && !s.isHuman;
+    const enabled = (st.isHost || guestCanMove) && !ui.hostDisconnected;
+    const status = s.isHuman
+      ? (s.connected ? "Human" : "Disconnected · AI playing")
+      : (lobby ? "Open seat · AI if unfilled" : "AI");
+    const team = seatTeam(s.seat) === 0 ? "A" : "B";
+    return '<button type="button" class="seat-choice seat-choice-' + team.toLowerCase() +
+      (selected === s.seat ? ' seat-selected' : '') +
+      (!s.isHuman ? ' seat-available' : '') +
+      '" data-seat="' + s.seat + '" draggable="' + (st.isHost && !ui.hostDisconnected ? 'true' : 'false') +
+      '" aria-pressed="' + (selected === s.seat) + '"' + (enabled ? '' : ' aria-disabled="true"') + '>' +
+      '<span class="seat-choice-top"><span>Seat ' + (s.seat + 1) + '</span><span class="team-tag team-' + team.toLowerCase() + '">Team ' + team + '</span></span>' +
+      '<strong class="seat-choice-name">' + escapeHtml(s.name) + (s.seat === st.mySeat ? ' (You)' : '') + '</strong>' +
+      '<span class="muted">' + (s.isHost ? '★ Host · ' : '') + status + (guestCanMove ? ' · Tap to move here' : '') + '</span>' +
+      '</button>';
+  }).join("");
+
+  return '<div class="panel seat-editor" id="seat-editor">' +
+    '<div class="seat-editor-head"><div><strong>' + (lobby ? 'Arrange seats and teams' : 'Arrange seats for the next hand') + '</strong>' +
+    '<div class="muted">' + instructions + '</div></div>' +
+    (st.isHost ? '<div class="seat-editor-actions">' +
+      '<button class="btn-quiet" id="btn-shuffle-seats">Shuffle seats</button>' +
+      '<button class="btn-quiet" id="btn-lock-seats" aria-pressed="' + !!st.seatsLocked + '">' + (st.seatsLocked ? 'Unlock seats' : 'Lock seats') + '</button>' +
+      '</div>' : '') +
+    '</div>' +
+    '<div class="seat-team-legend">' +
+      '<span class="team-tag team-a">Team A · Odd seats (1, 3, 5…)' + (between ? ' · Next level ' + levelText(levels[0]) : '') + '</span>' +
+      '<span class="team-tag team-b">Team B · Even seats (2, 4, 6…)' + (between ? ' · Next level ' + levelText(levels[1]) : '') + '</span>' +
+    '</div>' +
+    '<div class="seat-arrangement">' + cards + '</div>' +
+    (between ? '<div class="muted" style="margin-top:10px">Levels and the next dealer stay with their seats. Players who move to the other team take on that team’s level.</div>' : '') +
+    (lobby && ui.localError ? '<div class="error-text" style="margin-top:8px">' + escapeHtml(ui.localError) + '</div>' : '') +
+    '</div>';
+}
+
+let draggedSeat = null;
+
+function bindSeatEditor(st) {
+  if (!document.getElementById("seat-editor")) return;
+  const version = st.seatVersion || 0;
+  document.getElementById("btn-shuffle-seats")?.addEventListener("click", () => {
+    ui.selectedSeat = null;
+    sendIntent({ type: "shuffleSeats", seatVersion: version });
+  });
+  document.getElementById("btn-lock-seats")?.addEventListener("click", () => {
+    ui.selectedSeat = null;
+    sendIntent({ type: "lockSeats", locked: !st.seatsLocked, seatVersion: version });
+  });
+
+  document.querySelectorAll("[data-seat]").forEach((el) => {
+    const seat = Number(el.getAttribute("data-seat"));
+    el.addEventListener("click", () => {
+      if (ui.hostDisconnected) return;
+      if (st.isHost) {
+        const selected = ui.selectedSeat != null && ui.selectedSeatVersion === version ? ui.selectedSeat : null;
+        ui.localError = "";
+        if (selected === null) {
+          ui.selectedSeat = seat;
+          ui.selectedSeatVersion = version;
+        } else if (selected === seat) {
+          ui.selectedSeat = null;
+        } else {
+          ui.selectedSeat = null;
+          sendIntent({ type: "swapSeats", from: selected, to: seat, seatVersion: version });
+          return;
+        }
+        render();
+      } else if (!st.seatsLocked && !st.seats[seat].isHuman) {
+        sendIntent({ type: "requestSeat", to: seat, seatVersion: version });
+      }
+    });
+
+    if (st.isHost) {
+      el.addEventListener("dragstart", (e) => {
+        draggedSeat = { from: seat, version };
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", String(seat));
+        }
+      });
+      el.addEventListener("dragover", (e) => {
+        if (!draggedSeat) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        el.classList.add("seat-drag-over");
+      });
+      el.addEventListener("dragleave", () => el.classList.remove("seat-drag-over"));
+      el.addEventListener("drop", (e) => {
+        e.preventDefault();
+        el.classList.remove("seat-drag-over");
+        const d = draggedSeat;
+        draggedSeat = null;
+        ui.selectedSeat = null;
+        if (d && d.from !== seat && !ui.hostDisconnected) {
+          sendIntent({ type: "swapSeats", from: d.from, to: seat, seatVersion: d.version });
+        }
+      });
+      el.addEventListener("dragend", () => {
+        draggedSeat = null;
+        document.querySelectorAll(".seat-drag-over").forEach((x) => x.classList.remove("seat-drag-over"));
+      });
+    }
+  });
+}
+
 function renderRulesPanel() {
   return `
     <div class="panel">
@@ -795,6 +939,14 @@ function renderRulesPanel() {
           count: Single ×2, Pair ×4, 2-Tractor ×8). Below threshold declarers advance (+3 at 0 pts, +2
           below half-threshold, +1 otherwise); at/above threshold attackers take over and advance +1
           level per 20% of deck points above threshold.
+        </div>
+        <div>
+          <strong>Seats & Teams:</strong> Team A always occupies odd-numbered seats (1, 3, 5…) and
+          Team B even-numbered seats (2, 4, 6…). The host can rearrange or shuffle seats in the lobby
+          or between hands. Guests may move to an open or AI seat unless the host locks seats.
+          <strong>Levels belong to seat-teams:</strong> when players move between hands, each team
+          keeps its level, and the next dealer remains the same seat. A player who changes teams
+          plays at their new team's level. Disconnected players rejoin the seat they were moved to.
         </div>
       </div>
     </div>
@@ -911,21 +1063,8 @@ function renderRoomLobby(st) {
           </div>
           ${st.isHost ? `<button class="btn-primary" id="btn-start-game">Start Game (Fill Empty with AI)</button>` : `<span class="muted">Waiting for host to start...</span>`}
         </div>
-        <div class="seat-grid">
-          ${st.seats.map((s) => `
-            <div class="seat-item">
-              <div>
-                <strong>Seat ${s.seat + 1}: ${escapeHtml(s.name)}</strong>
-                ${s.seat === st.mySeat ? ' <span class="muted">(You)</span>' : ""}
-                ${s.isHost ? ' <span class="muted">★ Host</span>' : ""}
-              </div>
-              <span class="team-tag ${seatTeam(s.seat) === 0 ? "team-a" : "team-b"}">
-                ${seatTeam(s.seat) === 0 ? "Team A" : "Team B"}
-              </span>
-            </div>
-          `).join("")}
-        </div>
       </div>
+      ${renderSeatEditor(st, true)}
     </div>
   `;
 
@@ -951,6 +1090,7 @@ function renderRoomLobby(st) {
   document.getElementById("btn-start-game")?.addEventListener("click", () => {
     sendIntent({ type: "startGame" });
   });
+  bindSeatEditor(st);
 }
 
 function renderGame(st) {
@@ -991,7 +1131,7 @@ function renderGame(st) {
         <div class="seat-badge ${isWin ? "winner" : isAct ? "active" : ""}">
           <div class="seat-name">${escapeHtml(s.name)}${s.seat === st.mySeat ? " (You)" : ""}</div>
           <div class="seat-meta">
-            <span>T${tLabel} · ${s.cardCount}</span>
+            <span>Seat ${s.seat + 1} · Team ${tLabel} · ${s.cardCount} cards</span>
             ${st.dealer === s.seat ? '<span class="mini-pill pill-dealer">Dealer</span>' : ""}
             ${st.dealer !== s.seat && seatTeam(s.seat) === st.declarerTeam ? '<span class="mini-pill pill-declarer">Decl</span>' : ""}
             ${!s.isHuman ? '<span class="mini-pill pill-ai">AI</span>' : ""}
@@ -1092,6 +1232,8 @@ function renderGame(st) {
           `}
         </div>
       ` : ""}
+
+      ${canArrangeSeats(st.phase) ? renderSeatEditor(st, false) : ""}
 
       <!-- FELT TABLE -->
       <div class="felt-table">
@@ -1311,6 +1453,7 @@ function render() {
     renderRoomLobby(ui.viewState);
   } else {
     renderGame(ui.viewState);
+    bindSeatEditor(ui.viewState);
   }
 }
 
